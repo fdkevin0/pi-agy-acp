@@ -41,6 +41,7 @@ import { deferred, digest } from '../src/util.ts'
 import {
   bridgeSystemPrompt,
   EMPTY_INPUT_CONTINUATION,
+  openingPrompts,
   renderSessionInstructions,
   REPLAY_BUDGET_BYTES,
 } from '../src/history.ts'
@@ -5991,4 +5992,60 @@ test('explicit resetConversations, dispose, and binary upgrade delete dormant se
     false,
   )
   assert.match(rt3.prompts()[1].text, /<pi_history>/)
+})
+
+test('an opening prompt over agy single-input limit sends instructions first and keeps history and input whole', async (t) => {
+  const { adapter, prompts } = makeRuntime(t)
+  const bigSys = {
+    ...sys,
+    content: [{ type: 'text', text: `You are Pi.\n${'S'.repeat(160_000)}` }],
+  }
+  const chunks = await collect(
+    adapter.stream({
+      provider: 'antigravity',
+      model: 'gemini-4-argon',
+      sessionId: 'S-OPEN-LIMIT',
+      messages: [
+        bigSys,
+        user('u0', 'earlier question'),
+        assistant('a0', [{ type: 'text', text: 'earlier answer' }]),
+        user('u1', `${'A'.repeat(40_000)} FINAL-QUESTION`),
+      ],
+    }),
+  )
+  assert.equal(finishOf(chunks).reason.kind, 'stop')
+  const sent = prompts()
+  assert.equal(sent.length, 2, 'instructions and live input go in two prompts')
+  assert.equal(sent[0].session, sent[1].session)
+  for (const p of sent)
+    assert.ok(Buffer.byteLength(p.text, 'utf8') <= 192_000, 'each prompt fits agy')
+  assert.match(sent[0].text, /<system_instructions>/)
+  assert.doesNotMatch(sent[0].text, /FINAL-QUESTION/)
+  assert.doesNotMatch(sent[1].text, /<system_instructions>/)
+  assert.match(sent[1].text, /<pi_history>[\s\S]*earlier answer[\s\S]*<\/pi_history>/)
+  assert.match(sent[1].text, /FINAL-QUESTION$/)
+  assert.match(textOf(chunks), /FINAL-QUESTION$/, 'only the live turn streams to Pi')
+})
+
+test('instructions larger than one agy input split into several preludes ahead of the live prompt', () => {
+  const tools = Array.from({ length: 30 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: `line\n${'d'.repeat(2_000)}`,
+    inputSchema: { type: 'object' },
+  }))
+  const prompts = openingPrompts(
+    [user('h1', 'earlier question')],
+    [user('u1', `${'q'.repeat(40_000)} LIVE-INPUT`)],
+    { system: `rules\n${'line of rules\n'.repeat(10_500)}`, supplementalTools: tools },
+  )
+  assert.equal(prompts.length, 3)
+  for (const blocks of prompts) {
+    const bytes = blocks.reduce((n, b) => n + Buffer.byteLength(b.text, 'utf8'), 0)
+    assert.ok(bytes <= 192_000, `prompt of ${bytes} bytes fits agy`)
+  }
+  assert.match(prompts[0][0].text, /part 1 of 2\. .*More harness instructions follow/)
+  assert.match(prompts[1][0].text, /<\/harness_tool_instructions>[\s\S]*part 2 of 2\./)
+  const live = prompts[2].map((b) => b.text).join('')
+  assert.match(live, /<pi_history>[\s\S]*earlier question/)
+  assert.match(live, /LIVE-INPUT$/)
 })

@@ -51,9 +51,9 @@ import {
   bridgeSystemPrompt,
   inputPrompt,
   MCP_SERVER_NAME,
+  openingPrompts,
   renderSessionInstructions,
   renderTranscript,
-  replayPrompt,
   splitSystem,
   type AcpPromptBlock,
 } from './history.ts'
@@ -812,11 +812,14 @@ export class AntigravityRuntime {
         effort = await this.select(conv, proc, options.model, effort)
         this.assertOwner(proc, conv, conv.sessionId)
         let blocks: AcpPromptBlock[]
+        let preludes: AcpPromptBlock[][] = []
         if (plan.rebuild) {
-          blocks = replayPrompt(plan.history, plan.input, {
+          const prompts = openingPrompts(plan.history, plan.input, {
             system: split.system,
             supplementalTools,
           })
+          blocks = prompts[prompts.length - 1] as AcpPromptBlock[]
+          preludes = prompts.slice(0, -1)
         } else {
           blocks = inputPrompt(plan.input)
           if (supplementalTools.length > 0) {
@@ -831,6 +834,12 @@ export class AntigravityRuntime {
           if (toolDelta.length > 0)
             blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
         }
+        for (const prelude of preludes) {
+          if (options.signal?.aborted) break
+          await this.runPrelude(conv, proc, prelude, options.signal)
+        }
+        // A session holding instructions without its history must be rebuilt.
+        if (preludes.length > 0 && options.signal?.aborted) conv.dirty = true
         if (options.signal?.aborted) {
           this.dropTurn(conv, 'The harness cancelled this request.')
           yield {
@@ -1644,6 +1653,32 @@ export class AntigravityRuntime {
     conv.advertisedToolDigests.clear()
     conv.knownTools.clear()
     conv.reportedToolCalls.clear()
+  }
+
+  /**
+   * Deliver one prelude of session instructions before the live turn. No turn
+   * is bound while it runs, so the agent's reply is dropped and any tool call
+   * it attempts is refused by {@link callTool}.
+   */
+  private async runPrelude(
+    conv: Conversation,
+    proc: AcpProcess,
+    blocks: AcpPromptBlock[],
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    this.assertOwner(proc, conv, conv.sessionId)
+    const sessionId = conv.sessionId as string
+    const cancel = () => proc.cancel(sessionId)
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      await proc.prompt(sessionId, blocks)
+    } catch (error) {
+      conv.dirty = true
+      throw mapError(error)
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+    }
+    this.assertOwner(proc, conv, conv.sessionId)
   }
 
   private startPrompt(
