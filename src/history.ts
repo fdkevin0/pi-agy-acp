@@ -30,6 +30,13 @@ export const CALL_TOOL_NAME = 'pi_call_tool'
  */
 export const REPLAY_BUDGET_BYTES = 160_000
 
+/**
+ * Byte ceiling for one prelude prompt that carries session instructions
+ * ahead of the live turn, kept below `agy`'s 192,000-byte single-`USER_INPUT`
+ * truncation limit with room for the acknowledgement line.
+ */
+export const PRELUDE_CHUNK_BYTES = 184_000
+
 const HISTORY_OPEN = '<pi_history>\n'
 const HISTORY_CLOSE = '\n</pi_history>\n\n'
 /** Upper bound of the omission notice, reserved before history is selected. */
@@ -111,7 +118,7 @@ export function bridgeSystemPrompt(): string {
   return [
     'You are the primary model of a Pi coding agent session. The harness owns the conversation, the tools, and their permissions.',
     `Every harness tool is available to you under the prefix \`${AGENT_TOOL_PREFIX}\`: a tool named \`X\` in the harness instructions is the tool \`${AGENT_TOOL_PREFIX}X\`. If \`${AGENT_TOOL_PREFIX}X\` is absent from your direct tool declarations, invoke it via \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments exactly as their schemas define.`,
-    'When the first user message contains <system_instructions>, <harness_tool_instructions>, or <pi_history> blocks, treat <system_instructions> and <harness_tool_instructions> as harness instructions for the entire session and <pi_history> as the earlier part of this conversation; continue from the newest input after them without repeating completed actions.',
+    'When the opening user messages contain <system_instructions>, <harness_tool_instructions>, or <pi_history> blocks, treat <system_instructions> and <harness_tool_instructions> as harness instructions for the entire session and <pi_history> as the earlier part of this conversation; continue from the newest input after them without repeating completed actions. Large instructions may arrive split across several opening messages marked as harness instruction parts; answer each of those with only OK.',
   ].join('\n')
 }
 
@@ -277,6 +284,97 @@ export function replayPrompt(
   }
   blocks.push(...inputBlocks)
   return blocks
+}
+
+/**
+ * Plan the prompts that (re)create a session. While the session instructions
+ * and live input fit in one prompt without starving history or exceeding
+ * `agy`'s single-input truncation limit, this returns the single
+ * {@link replayPrompt}. Otherwise the instructions go first as one or more
+ * prelude prompts (each <= {@link PRELUDE_CHUNK_BYTES} plus a short
+ * acknowledgement footer) and the final prompt carries `<pi_history>` and the
+ * live input with the full replay budget.
+ * @param history - messages before the trailing input.
+ * @param input - trailing input messages sent as live content.
+ * @param options - session instructions and replay byte ceiling.
+ * @returns prompts in send order; only the last one is the live turn.
+ */
+export function openingPrompts(
+  history: readonly RequestMessage[],
+  input: readonly RequestMessage[],
+  options: ReplayPromptOptions = {},
+): AcpPromptBlock[][] {
+  const preamble = renderSessionInstructions(
+    options.system ?? '',
+    options.supplementalTools ?? [],
+  )
+  const maxBytes = options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES
+  const inputBlocks =
+    input.length > 0
+      ? inputPrompt(input)
+      : [{ type: 'text' as const, text: EMPTY_INPUT_CONTINUATION }]
+  const historyOverhead =
+    history.length > 0
+      ? utf8Bytes(HISTORY_OPEN) +
+        utf8Bytes(HISTORY_CLOSE) +
+        OMISSION_NOTICE_RESERVE_BYTES
+      : 0
+  // Without history, avoid an extra prelude LLM round-trip while preamble + input still fit under agy's 192 KB cap.
+  const singlePromptLimit =
+    history.length > 0 || options.maxHistoryBytes !== undefined
+      ? maxBytes
+      : Math.max(maxBytes, PRELUDE_CHUNK_BYTES)
+  if (
+    preamble.length === 0 ||
+    utf8Bytes(preamble) + textBytes(inputBlocks) + historyOverhead <=
+      singlePromptLimit
+  )
+    return [replayPrompt(history, input, options)]
+  const parts = splitWithinBytes(preamble, PRELUDE_CHUNK_BYTES)
+  const preludes = parts.map((text, index) => [
+    {
+      type: 'text' as const,
+      text: `${text}${preludeAck(index + 1, parts.length)}`,
+    },
+  ])
+  return [
+    ...preludes,
+    replayPrompt(history, input, { maxHistoryBytes: maxBytes }),
+  ]
+}
+
+function preludeAck(part: number, total: number): string {
+  const next =
+    part < total
+      ? 'More harness instructions follow.'
+      : 'The conversation history and the newest input arrive in the next message.'
+  return `\n[Harness instructions part ${part} of ${total}. ${next} Reply with only OK and do not call any tools.]`
+}
+
+function textBytes(blocks: readonly AcpPromptBlock[]): number {
+  return blocks.reduce(
+    (total, block) =>
+      total + (block.type === 'text' ? utf8Bytes(block.text) : 0),
+    0,
+  )
+}
+
+/**
+ * Split text into chunks of at most `maxBytes`, breaking after a newline when
+ * one falls in the second half of a chunk.
+ */
+function splitWithinBytes(text: string, maxBytes: number): string[] {
+  const chunks: string[] = []
+  let rest = text
+  while (utf8Bytes(rest) > maxBytes) {
+    let head = headWithinBytes(rest, maxBytes)
+    const newline = head.lastIndexOf('\n')
+    if (newline > head.length / 2) head = head.slice(0, newline + 1)
+    chunks.push(head)
+    rest = rest.slice(head.length)
+  }
+  if (rest.length > 0) chunks.push(rest)
+  return chunks
 }
 
 /**

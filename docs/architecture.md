@@ -35,7 +35,13 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   (`<harness_tool_instructions>`), and trailing live input are always emitted
   complete. `<pi_history>` fills the remaining bytes of the 160,000-byte replay
   budget (`REPLAY_BUDGET_BYTES`, kept under `agy`'s 192,000-byte single
-  `USER_INPUT` limit) newest-first.
+  `USER_INPUT` limit) newest-first. When `<system_instructions>` +
+  `<harness_tool_instructions>` + live input would starve history or exceed
+  `PRELUDE_CHUNK_BYTES` (`184,000` bytes), `openingPrompts()` sends the
+  instructions first as one or more prelude prompts (asking for `OK` with no
+  bound turn, while still inspecting SQLite hidden errors and marking the
+  session dirty on abort/failure) so `<pi_history>` and the live input stay
+  intact in the final prompt.
 - If the single newest history item is an oversized tool result and remaining
   budget exceeds 1,024 bytes, it is head-truncated on UTF-8 code-point
   boundaries. Historical images render as `[image]`; trailing user images and
