@@ -41,6 +41,7 @@ import { deferred, digest } from '../src/util.ts'
 import {
   bridgeSystemPrompt,
   EMPTY_INPUT_CONTINUATION,
+  openingPrompts,
   renderSessionInstructions,
   REPLAY_BUDGET_BYTES,
 } from '../src/history.ts'
@@ -6120,4 +6121,122 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
   assert.notEqual(conv.sessionId, secondSid)
   assert.equal(conv.dirty, false)
   assert.match(rt.prompts()[2].text, /<pi_history>/)
+})
+
+test('opening prompt over agy single-input limit sends instructions as prelude and keeps history and input whole', async (t) => {
+  const { adapter, prompts } = makeRuntime(t)
+  const bigSys = {
+    ...sys,
+    content: [{ type: 'text', text: `You are Pi.\n${'S'.repeat(160_000)}` }],
+  }
+  const chunks = await collect(
+    adapter.stream({
+      provider: 'antigravity',
+      model: 'gemini-4-argon',
+      sessionId: 'S-OPEN-LIMIT',
+      messages: [
+        bigSys,
+        user('u0', 'earlier question'),
+        assistant('a0', [{ type: 'text', text: 'earlier answer' }]),
+        user('u1', `${'A'.repeat(40_000)} FINAL-QUESTION`),
+      ],
+    }),
+  )
+  assert.equal(finishOf(chunks).reason.kind, 'stop')
+  const sent = prompts()
+  assert.equal(sent.length, 2, 'instructions and live input go in two prompts')
+  assert.equal(sent[0].session, sent[1].session)
+  assert.ok(Buffer.byteLength(sent[0].text, 'utf8') <= 192_000)
+  assert.ok(Buffer.byteLength(sent[1].text, 'utf8') <= 192_000)
+  assert.match(sent[0].text, /<system_instructions>/)
+  assert.doesNotMatch(sent[0].text, /FINAL-QUESTION/)
+  assert.doesNotMatch(sent[1].text, /<system_instructions>/)
+  assert.match(
+    sent[1].text,
+    /<pi_history>[\s\S]*earlier answer[\s\S]*<\/pi_history>/,
+  )
+  assert.match(sent[1].text, /FINAL-QUESTION$/)
+  assert.match(
+    textOf(chunks),
+    /FINAL-QUESTION$/,
+    'only the live turn streams to Pi',
+  )
+})
+
+test('openingPrompts splits multi-chunk instructions into preludes and skips preludes when history-free opening fits 184 KB', () => {
+  const tools = Array.from({ length: 30 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: `line\n${'d'.repeat(2_000)}`,
+    inputSchema: { type: 'object' },
+  }))
+  const prompts = openingPrompts(
+    [user('h1', 'earlier question')],
+    [user('u1', `${'q'.repeat(40_000)} LIVE-INPUT`)],
+    {
+      system: `rules\n${'line of rules\n'.repeat(10_500)}`,
+      supplementalTools: tools,
+    },
+  )
+  assert.equal(prompts.length, 3)
+  assert.ok(Buffer.byteLength(prompts[0][0].text, 'utf8') <= 192_000)
+  assert.ok(Buffer.byteLength(prompts[1][0].text, 'utf8') <= 192_000)
+  assert.ok(
+    prompts[2].reduce((n, b) => n + Buffer.byteLength(b.text, 'utf8'), 0) <=
+      192_000,
+  )
+  assert.match(
+    prompts[0][0].text,
+    /part 1 of 2\. .*More harness instructions follow/,
+  )
+  assert.match(
+    prompts[1][0].text,
+    /<\/harness_tool_instructions>[\s\S]*part 2 of 2\./,
+  )
+  const live = prompts[2].map((b) => b.text).join('')
+  assert.match(live, /<pi_history>[\s\S]*earlier question/)
+  assert.match(live, /LIVE-INPUT$/)
+
+  // Without history, 20 KB system + 145 KB input (165 KB <= 184 KB) stays a single prompt.
+  const single = openingPrompts([], [user('u1', 'x'.repeat(145_000))], {
+    system: 's'.repeat(20_000),
+  })
+  assert.equal(single.length, 1)
+})
+
+test('prelude failure or hidden SQLite error surfaces immediately and marks the session dirty for rebuild', async (t) => {
+  const rt = makeRuntime(t)
+  const quotaSys = {
+    ...sys,
+    content: [
+      {
+        type: 'text',
+        text: `STEP 17 {"reason":"QUOTA_EXHAUSTED","details":"quota exhausted"}\n${'S'.repeat(160_000)}`,
+      },
+    ],
+  }
+  await assert.rejects(
+    collect(
+      rt.runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'PRELUDE-ERR',
+        messages: [quotaSys, user('u1', `${'A'.repeat(40_000)} after prelude`)],
+      }),
+    ),
+    (err) => err?.code === 'QUOTA',
+  )
+  const conv = rt.runtime.conversations.get('PRELUDE-ERR')
+  assert.equal(conv.dirty, true)
+  const firstSid = conv.sessionId
+
+  // Next turn rebuilds into a fresh session instead of reusing the failed prelude session.
+  const okChunks = await collect(
+    rt.runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'PRELUDE-ERR',
+      messages: [sys, user('u1', 'recovered turn')],
+    }),
+  )
+  assert.equal(finishOf(okChunks).reason.kind, 'stop')
+  assert.notEqual(conv.sessionId, firstSid)
+  assert.equal(conv.dirty, false)
 })
