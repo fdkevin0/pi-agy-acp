@@ -4747,7 +4747,7 @@ test('runtime surfaces hidden SQLite QUOTA_EXHAUSTED on end_turn and refusal whi
   assert.equal(finishOf(refusalChunks).reason.kind, 'error')
   assert.equal(finishOf(refusalChunks).reason.failure.code, 'REFUSAL')
 
-  // agy 1.5.18 swallows corrupt PNG INVALID_ARGUMENT (code 400) into step_type=17 with end_turn (no usage).
+  // agy swallows corrupt PNG INVALID_ARGUMENT (code 400) into step_type=17 with end_turn (no usage).
   await assert.rejects(
     collect(
       adapter.stream({
@@ -5741,7 +5741,7 @@ test('idle sweep + front reap resumes session via session/resume with fresh MCP 
 })
 
 test('session/resume falls back to session/new + replayPrompt and cleans artifacts on -32603 and -32002', async (t) => {
-  // Case 1: -32603 (missing DB on disk, matching live agy 1.5.18 under --process-per-session).
+  // Case 1: -32603 (missing DB on disk under --process-per-session).
   let clock1 = 1_000
   const warnings1 = []
   const rt1 = makeRuntime(t, {

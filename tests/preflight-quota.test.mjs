@@ -2126,7 +2126,7 @@ test('ModelCatalog uses exact modelId matching in deriveEfforts and preserves gl
   assert.deepEqual(catalog.effortList(), ['low', 'high'])
 })
 
-test('ModelCatalog derives efforts for full agy 1.5.18 inventory including Neon, Hydrogen, Orchestrators, and gateway duplicate-name IDs', (t) => {
+test('ModelCatalog derives efforts for full agy 1.5.23 inventory including Neon, Hydrogen, Orchestrators, and gateway duplicate-name IDs', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'pi-catalog-1518-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const catalog = new ModelCatalog(join(root, 'catalog.json'))

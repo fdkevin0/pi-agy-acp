@@ -22,13 +22,13 @@ function formatAccount(account?: AccountInfo): string {
   return [account?.email, account?.plan].filter(Boolean).join(' · ')
 }
 
-/** Active model identity from Pi (`id` plus optional display `name` for `/usage` labels such as `Orchestrator (Carbon)`). */
+/** Active model identity from Pi (`id` plus optional display `name` for `agy usage` labels such as `Orchestrator (Carbon)`). */
 export interface QuotaModelRef {
   readonly id: string
   readonly name?: string
 }
 
-// `agy` `/usage` prefixes closed, exhaustive member lists with "Models within this group:";
+// `agy usage` prefixes closed, exhaustive member lists with "Models within this group:";
 // unprefixed descriptions are free-form prose notes.
 const EXPLICIT_MEMBERS_PREFIX = /^\s*models within this group:\s*/i
 const CLAUSE_SPLIT = /[,;\n/|&+]+|\b(?:and|or)\b/i
@@ -40,7 +40,7 @@ const EFFORT_QUALIFIER_PATTERN = [
   'extra[-_]low',
   ...[...EFFORTS].sort((a, b) => b.length - a.length),
 ].join('|')
-// Effort or thinking-mode suffixes in model IDs (`-thinking`) and `/usage` labels (`(Thinking)`).
+// Effort or thinking-mode suffixes in model IDs (`-thinking`) and `agy usage` labels (`(Thinking)`).
 const ID_QUALIFIER_SUFFIX = new RegExp(
   `[-_](?:(${EFFORT_QUALIFIER_PATTERN})(?:[-_]effort)?|(thinking))$`,
   'i',
