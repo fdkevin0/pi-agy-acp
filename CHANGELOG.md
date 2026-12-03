@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.6](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.5...v0.2.6) (2026-12-03)
+
+
+### Features
+
+* **agy:** adapt to agy 1.5.23 usage subcommand, retry notices, and -32002 errors ([#62](https://github.com/fdkevin0/pi-agy-acp/issues/62)) ([5f9c705](https://github.com/fdkevin0/pi-agy-acp/commit/5f9c705e83ecc4798cb6d7b705dddd33464f1b2e))
+
 ## [0.2.5](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.4...v0.2.5) (2026-11-28)
 
 
