@@ -21,7 +21,7 @@ In interactive TUI mode, `/agy-acp quota` (`Fetching Antigravity quota...`) and
 `/agy-acp refresh` (`Refreshing Antigravity models...`) display a cancellable
 loader. Pressing Escape returns to the editor: `/agy-acp refresh` cancels the
 caller's wait, while `/agy-acp quota` hides the pending panel even if the
-underlying `/usage` query finishes updating the cache. Non-TUI modes run
+underlying `agy usage` query finishes updating the cache. Non-TUI modes run
 directly without a loader.
 
 ### Status panel
@@ -41,7 +41,7 @@ healthy runtime uses a warning.
 
 ### Quota panel
 
-Quota is read through `agy -p /usage --output-format json`. Disabled quota
+Quota is read through `agy usage --output-format json`. Disabled quota
 buckets are excluded. Each model group renders one row per usable quota window
 with a 12-cell bar, a rounded percentage, and a relative reset countdown:
 
@@ -95,7 +95,7 @@ unavailable fields:
 
 ### Quota status and warnings
 
-After an `antigravity-acp` run settles, the extension refreshes `/usage` in the
+After an `antigravity-acp` run settles, the extension refreshes `agy usage` in the
 background (sharing any in-flight request and respecting the 2-minute TTL) and
 displays a compact status bar indicator such as `AGY 20%` (or `AGY 80%` in
 `remaining` mode):
@@ -164,7 +164,7 @@ session databases).
   refusing symlinked paths. Sync failures warn rather than aborting startup. A
   custom `PI_AGY_HOME` stays isolated and never copies tokens from default `agy`
   directories.
-- **Global quota scope:** `agy -p /usage` does not accept `--gemini-dir`, so
+- **Global quota scope:** `agy usage` does not accept `--gemini-dir`, so
   quota queries always reflect the global `agy` CLI account. Do not commit or
   share `PI_AGY_HOME`.
 
@@ -225,8 +225,9 @@ or invokes/distributes binary patches.
 ## Compatibility limits
 
 - Requires Node.js >= 22.19.0, Pi (`@earendil-works/*`) 1.5.x, and `agy` >=
-  1.5.18 (which adds long-turn OAuth/503 recovery and fixes Windows cross-drive
-  plugin loading). Older `@mariozechner/*` Pi interfaces are not supported.
+  1.5.23 (which adds the standalone `agy usage` subcommand, standardizes
+  `-32002` unknown-session ACP errors, and updates combined reasoning+output
+  retry handling). Older `@mariozechner/*` Pi interfaces are not supported.
 - Sampling parameters, output limits, forced `toolChoice`, and provider-scoped
   environment overrides are not mapped to ACP.
 

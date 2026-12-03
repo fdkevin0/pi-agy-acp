@@ -399,6 +399,13 @@ export class AntigravityRuntime {
       }
       return result
     } catch (error) {
+      if (
+        error instanceof JsonRpcRemoteError &&
+        error.rpc.code === -32002 &&
+        this.owns(proc, conv, sessionId)
+      ) {
+        conv.dirty = true
+      }
       if (!harvested) {
         this.harvestSessionTurnData(conv, sessionId, model, modelFloor, {
           turn,
@@ -1443,6 +1450,13 @@ export class AntigravityRuntime {
     const configOptions = await proc
       .setConfigOption(sessionId, optionId, value)
       .catch((error: unknown) => {
+        if (
+          error instanceof JsonRpcRemoteError &&
+          error.rpc.code === -32002 &&
+          this.owns(proc, conv, sessionId)
+        ) {
+          conv.dirty = true
+        }
         throw mapError(error)
       })
     this.assertOwner(proc, conv, sessionId)

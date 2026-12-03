@@ -33,12 +33,17 @@ import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
 const AGENT_RETRY_NOTICE = /^\s*⚠\s*API error \(attempt \d+\)/
-/** First sentence of the notice agy inserts when one generation hits its own output cap. */
+/** First sentence of the notice agy (<= 1.5.22) inserts when one generation hits its output cap. */
 const OUTPUT_LIMIT_HEAD =
   'your previous response was cut off because it exceeded the output token limit'
 /** Second sentence of that same notice. */
 const OUTPUT_LIMIT_TAIL =
   'please continue from where you left off, keeping your response shorter'
+/** Discarded-attempt prefix agy 1.5.23+ emits on retryable generation failures (`%s\n%s\nRetries remaining: %d`). */
+const DISCARDED_ATTEMPT_PREFIX = 'a response attempt was discarded'
+/** Standalone retry guidance agy 1.5.23+ pairs with combined reasoning+output limit discards. */
+const REASONING_OUTPUT_LIMIT_TAIL =
+  'please keep your reasoning and response shorter'
 /** Internal retry notice agy emits when an upstream stream is interrupted mid-turn. */
 const STREAM_INTERRUPTED =
   'the stream was interrupted. please continue the task you were working on.'
@@ -49,7 +54,7 @@ const EMPTY_MODEL_OUTPUT_BODY =
   'model output must contain either output text or tool calls, these cannot both be empty, please try again'
 /** Generic retry notice prefix paired with a trailing `Retries remaining: <N>`. */
 const PROBLEM_RETRY_PREFIX = 'there was a problem'
-/** Cap on held characters while waiting for `Retries remaining: <N>` after `There was a problem`. */
+/** Cap on held characters while waiting for `Retries remaining: <N>` after a generic retry prefix. */
 const MAX_PROBLEM_NOTICE_CHARS = 512
 
 /** Collapse agy's warning mark, line-leading `Error:`, and line breaks so notices match across chunks. */
@@ -87,11 +92,13 @@ export function classifyOutputLimitNotice(
     if (/^retries remaining:\s*[1-9]\d*$/i.test(text)) return 'drop'
     return /^retries remaining:\s*$/i.test(text) ? 'hold' : 'emit'
   }
+  const normalized = stripped.replace(/\./g, '').replace(/\s+/g, ' ').trim()
   const full = `${OUTPUT_LIMIT_HEAD} ${OUTPUT_LIMIT_TAIL}`
   if (
     stripped === full ||
     stripped === OUTPUT_LIMIT_HEAD ||
     stripped === OUTPUT_LIMIT_TAIL ||
+    normalized === REASONING_OUTPUT_LIMIT_TAIL ||
     stripped === STREAM_INTERRUPTED ||
     stripped === EMPTY_MODEL_OUTPUT ||
     stripped === EMPTY_MODEL_OUTPUT_BODY
@@ -100,11 +107,25 @@ export function classifyOutputLimitNotice(
       return 'drop'
     return /^retries remaining:\s*$/i.test(retry) ? 'hold' : 'emit'
   }
+  if (/^a response attempt was discarded\b/.test(text)) {
+    if (/\bretries remaining:\s*[1-9]\d*$/.test(text)) return 'drop'
+    return text.length <= MAX_PROBLEM_NOTICE_CHARS ? 'hold' : 'emit'
+  }
+  if (
+    DISCARDED_ATTEMPT_PREFIX.startsWith(text) &&
+    text.startsWith('a response attempt')
+  )
+    return 'hold'
   if (full.startsWith(stripped) && stripped.startsWith('your previous'))
     return 'hold'
   if (
     OUTPUT_LIMIT_TAIL.startsWith(stripped) &&
     stripped.startsWith('please continue from where you left off')
+  )
+    return 'hold'
+  if (
+    REASONING_OUTPUT_LIMIT_TAIL.startsWith(normalized) &&
+    normalized.startsWith('please keep your reasoning')
   )
     return 'hold'
   if (

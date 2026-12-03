@@ -99,6 +99,7 @@ export interface AcpInitializeResult {
     }
     sessionCapabilities?: {
       resume?: Record<string, unknown>
+      fork?: Record<string, unknown>
     }
   }
 }

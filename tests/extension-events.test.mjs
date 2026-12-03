@@ -1223,7 +1223,7 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
     const replies = {
       initialize: {
         protocolVersion: 1,
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
         agentCapabilities: { promptCapabilities: { image: false, audio: false } },
       },
       'session/new': {
@@ -1285,7 +1285,7 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
   }
   const h = mountExtension(t, {
     model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     spawnAcp,
   })
   assert.equal(
@@ -1351,7 +1351,7 @@ test('non-forced refreshModels skips spawning agy when catalog.json matches the 
     const replies = {
       initialize: {
         protocolVersion: 1,
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
         agentCapabilities: { promptCapabilities: { image: true } },
       },
       'session/new': {
@@ -1397,7 +1397,7 @@ test('non-forced refreshModels skips spawning agy when catalog.json matches the 
   const h = mountExtension(t, {
     runCommand: async () => {
       commands++
-      return { code: 0, stdout: '1.5.18', stderr: '' }
+      return { code: 0, stdout: '1.5.23', stderr: '' }
     },
     spawnAcp,
   })
@@ -1444,7 +1444,7 @@ test('/agy-acp refresh supports TUI loader cancellation and surfaces errors clea
             id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.18' },
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
               agentCapabilities: { promptCapabilities: { image: true } },
             },
           })}\n`,
@@ -1503,7 +1503,7 @@ test('/agy-acp refresh supports TUI loader cancellation and surfaces errors clea
       }),
   ]
   const h = harness(t, {
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     spawnAcp: () => spawnFactories.shift()(),
   })
   let loader = { dispose() {} }

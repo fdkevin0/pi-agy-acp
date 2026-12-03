@@ -775,11 +775,12 @@ async function handleLine(line) {
             },
             sessionCapabilities: {
               resume: {},
+              fork: {},
             },
           },
           agentInfo: {
             name: 'fake-agy',
-            version: process.env.FAKE_AGY_VERSION ?? '1.5.18',
+            version: process.env.FAKE_AGY_VERSION ?? '1.5.23',
           },
         },
       })
@@ -945,6 +946,16 @@ async function handleLine(line) {
     }
     const s = sessions.get(params?.sessionId)
     if (method === 'session/set_config_option') {
+      if (s === undefined) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32002,
+            message: `session "${params?.sessionId}" not found`,
+          },
+        })
+      }
       if (params.configId === 'model') s.model = params.value
       if (params.configId === 'thought_level') {
         // Fixed-variant families and orchestrators do not expose a thinking-level selector.
@@ -970,6 +981,16 @@ async function handleLine(line) {
       })
     }
     if (method === 'session/prompt') {
+      if (s === undefined) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32002,
+            message: `session "${params?.sessionId}" not found`,
+          },
+        })
+      }
       const text = params.prompt
         .filter((b) => b.type === 'text')
         .map((b) => b.text)
