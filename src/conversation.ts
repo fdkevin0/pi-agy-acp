@@ -33,12 +33,6 @@ import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
 const AGENT_RETRY_NOTICE = /^\s*⚠\s*API error \(attempt \d+\)/
-/** First sentence of the notice agy (<= 1.5.22) inserts when one generation hits its output cap. */
-const OUTPUT_LIMIT_HEAD =
-  'your previous response was cut off because it exceeded the output token limit'
-/** Second sentence of that same notice. */
-const OUTPUT_LIMIT_TAIL =
-  'please continue from where you left off, keeping your response shorter'
 /** Discarded-attempt prefix agy 1.5.23+ emits on retryable generation failures (`%s\n%s\nRetries remaining: %d`). */
 const DISCARDED_ATTEMPT_PREFIX = 'a response attempt was discarded'
 /** Standalone retry guidance agy 1.5.23+ pairs with combined reasoning+output limit discards. */
@@ -93,11 +87,7 @@ export function classifyOutputLimitNotice(
     return /^retries remaining:\s*$/i.test(text) ? 'hold' : 'emit'
   }
   const normalized = stripped.replace(/\./g, '').replace(/\s+/g, ' ').trim()
-  const full = `${OUTPUT_LIMIT_HEAD} ${OUTPUT_LIMIT_TAIL}`
   if (
-    stripped === full ||
-    stripped === OUTPUT_LIMIT_HEAD ||
-    stripped === OUTPUT_LIMIT_TAIL ||
     normalized === REASONING_OUTPUT_LIMIT_TAIL ||
     stripped === STREAM_INTERRUPTED ||
     stripped === EMPTY_MODEL_OUTPUT ||
@@ -114,13 +104,6 @@ export function classifyOutputLimitNotice(
   if (
     DISCARDED_ATTEMPT_PREFIX.startsWith(text) &&
     text.startsWith('a response attempt')
-  )
-    return 'hold'
-  if (full.startsWith(stripped) && stripped.startsWith('your previous'))
-    return 'hold'
-  if (
-    OUTPUT_LIMIT_TAIL.startsWith(stripped) &&
-    stripped.startsWith('please continue from where you left off')
   )
     return 'hold'
   if (

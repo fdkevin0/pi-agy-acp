@@ -28,7 +28,7 @@ const LIVE_CATALOG = [
   { id: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
 ]
 
-// Matches real `agy 1.5.18 -p /usage --output-format json` schema and group descriptions.
+// Matches real `agy 1.5.23 usage --output-format json` schema and group descriptions.
 const liveGroups = (claudeRemaining = 0.1, resetTime = '2030-01-01T00:00:00Z') => [
   {
     name: 'Gemini Models',
@@ -482,7 +482,7 @@ const groups = (...items) => ({
   groups: items,
 })
 
-test('quota selection covers live agy 1.5.18 catalog, multi-group minimums, qualifiers, and ambiguity rejection', () => {
+test('quota selection covers live agy 1.5.23 catalog, multi-group minimums, qualifiers, and ambiguity rejection', () => {
   const liveSnapshot = snapshot()
   assert.deepEqual(
     LIVE_CATALOG.map((model) => formatQuotaStatus(liveSnapshot, model)),
