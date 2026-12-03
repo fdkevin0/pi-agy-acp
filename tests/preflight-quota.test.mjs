@@ -299,7 +299,7 @@ test('failed account discovery leaves quota usable, cleans startup, and attempts
   })
   runtime.preflight = {
     binary: 'fake',
-    version: '1.5.18',
+    version: '1.5.23',
     home,
     workspace: home,
     logFile: join(home, 'acp.log'),
@@ -377,10 +377,10 @@ test('binary discovery skips same-name directories and version error matches min
     /agy acp --login/,
   )
   assert.throws(
-    () => assertSupportedAgyVersion('1.5.17', binary),
-    /requires >= 1\.5\.18/,
+    () => assertSupportedAgyVersion('1.5.22', binary),
+    /requires >= 1\.5\.23/,
   )
-  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.18', binary))
+  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.23', binary))
 })
 
 test('quota reads without ACP startup, coalesces requests and preserves command errors', async (t) => {
@@ -403,8 +403,7 @@ test('quota reads without ACP startup, coalesces requests and preserves command 
       calls++
       assert.deepEqual(argv, [
         command,
-        '-p',
-        '/usage',
+        'usage',
         '--output-format',
         'json',
       ])
@@ -444,7 +443,7 @@ test('quota command survives failed optional model discovery', async (t) => {
   const command = join(root, 'agy')
   writeFileSync(
     command,
-    '#!/bin/sh\ncase "$*" in "-p /usage --output-format json") echo \'{"command":{"data":{"groups":[]}}}\';; *) exit 42;; esac\n',
+    '#!/bin/sh\ncase "$*" in "usage --output-format json") echo \'{"command":{"data":{"groups":[]}}}\';; *) exit 42;; esac\n',
     { mode: 0o755 },
   )
   const old = process.env.PI_AGY_COMMAND

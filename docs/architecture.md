@@ -93,8 +93,9 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   `tier`, `contextWindows`, and the subprocess-free binary fingerprint
   (`${realpath}:${dev}:${ino}:${size}:${mtimeNs}`).
 - Both `agy --version` (30 s timeout) and ACP `initialize` (`agentInfo.version`)
-  enforce `MIN_AGY_VERSION` (`1.5.18`, which adds long-turn OAuth/503 recovery
-  and fixes Windows cross-drive plugin loading).
+  enforce `MIN_AGY_VERSION` (`1.5.23`, which adds `agy usage`, standardizes
+  `-32002` unknown-session errors across ACP methods, and updates combined
+  reasoning+output retry guidance).
 - Non-forced refreshes reuse `catalog.json` without spawning `agy` whenever
   cached models match the current binary fingerprint. Loading a cache with a
   mismatched fingerprint drops cached `contextWindows` while keeping models
@@ -133,7 +134,9 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   tenant, re-applies model/effort via `select()`, and sends only the delta
   input. Any `JsonRpcRemoteError` from `session/resume` (including `-32603` and
   `-32002`) or history divergence cleans the dormant DB and falls back to
-  `session/new` + `replayPrompt()`. Explicit teardown (`resetConversations()`,
+  `session/new` + `replayPrompt()`. Unknown-session `-32002` errors from
+  `session/set_config_option` or `session/prompt` mark the conversation dirty
+  so the next turn rebuilds cleanly. Explicit teardown (`resetConversations()`,
   `dispose()`, binary upgrade, LRU eviction) deletes dormant DBs immediately.
 - **Pi lifecycle resets:** Compaction, tree navigation, and `session_start`
   (`new`, `resume`, `fork`) perform a light reset (closing conversation sessions
@@ -268,7 +271,7 @@ tool-heavy or continued turns:
 
 ## Quota reader and Pi stream contracts
 
-- **Quota reader (`src/quota.ts`):** Runs `agy -p /usage --output-format json`
+- **Quota reader (`src/quota.ts`):** Runs `agy usage --output-format json`
   with closed `stdin`, a 1 MiB `stdout` cap, a 45 s timeout, and early abort if
   `stderr` matches `Authentication required`. Uses a monotonic clock
   (`performance.now()`) for its 2-minute TTL, filters `disabled === true`

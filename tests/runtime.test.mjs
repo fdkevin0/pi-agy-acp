@@ -2399,12 +2399,12 @@ test('Windows preflight locates agy.exe in LOCALAPPDATA and PATH while skipping 
   )
 
   assert.throws(
-    () => assertSupportedAgyVersion('1.5.17', defaultWinExe),
-    /1\.5\.17.*agy update/,
+    () => assertSupportedAgyVersion('1.5.22', defaultWinExe),
+    /1\.5\.22.*agy update/,
   )
-  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.18', defaultWinExe))
+  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.23', defaultWinExe))
   assert.doesNotThrow(() =>
-    assertSupportedAgyVersion('Antigravity CLI 1.5.18', defaultWinExe),
+    assertSupportedAgyVersion('Antigravity CLI 1.5.23', defaultWinExe),
   )
   assert.doesNotThrow(() =>
     assertSupportedAgyVersion('fake-agy 0.0.1', defaultWinExe),
@@ -4262,12 +4262,12 @@ test('switching models in a reused session isolates gen_metadata rows and thrown
 
 test('initialize handshake rejects unsupported agentInfo.version even when --version is non-semver', async (t) => {
   const { runtime } = makeRuntime(t, {
-    env: { FAKE_AGY_VERSION: '1.5.17' },
+    env: { FAKE_AGY_VERSION: '1.5.22' },
     host: {
       runCommand: async () => ({ code: 0, stdout: 'unknown', stderr: '' }),
     },
   })
-  await assert.rejects(runtime.ensureReady(), /requires >= 1\.5\.18/)
+  await assert.rejects(runtime.ensureReady(), /requires >= 1\.5\.23/)
   assert.equal(runtime.process, undefined)
   assert.equal(runtime.bridge.server, undefined)
   assert.equal(runtime.status().state, 'error')
@@ -4354,7 +4354,7 @@ test('select handles models and efforts advertised inside grouped configOptions'
           initialize: (request, wire) =>
             sendWireResult(request, wire, {
               protocolVersion: 1,
-              agentInfo: { name: 'grouped-fake', version: '1.5.18' },
+              agentInfo: { name: 'grouped-fake', version: '1.5.23' },
             }),
           'session/new': (request, wire) =>
             sendWireResult(request, wire, {
@@ -4464,6 +4464,47 @@ test('AGY internal retry notices (stream interrupted, empty output, problem retr
   assert.equal(classifyOutputLimitNotice('Retries remaining: 0'), 'emit')
   assert.equal(classifyOutputLimitNotice('Retries remaining: 1'), 'drop')
   assert.equal(classifyOutputLimitNotice('Retries remaining:'), 'hold')
+  // agy 1.5.23+ discarded-attempt & combined reasoning+output limit notices.
+  assert.equal(
+    classifyOutputLimitNotice(
+      '⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.',
+    ),
+    'hold',
+  )
+  assert.equal(
+    classifyOutputLimitNotice(
+      '⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\nPlease keep your reasoning and response shorter.\nRetries remaining: 2',
+    ),
+    'drop',
+  )
+  assert.equal(
+    classifyOutputLimitNotice(
+      'Please keep your reasoning and response shorter.',
+    ),
+    'drop',
+  )
+  assert.equal(
+    classifyOutputLimitNotice('Please keep your reasoning'),
+    'hold',
+  )
+  assert.equal(
+    classifyOutputLimitNotice(
+      'A response attempt was discarded due to a generation error',
+    ),
+    'hold',
+  )
+  assert.equal(
+    classifyOutputLimitNotice(
+      'A response attempt was discarded due to a generation error\nRetries remaining: 1',
+    ),
+    'drop',
+  )
+  assert.equal(
+    classifyOutputLimitNotice(
+      'A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\nPlease keep your reasoning and response shorter.\nRetries remaining: 0',
+    ),
+    'emit',
+  )
 
   // Turn with only internal retry notices (including cross-chunk splits) must NOT emit text or mark produced=true.
   const emptyTurn = new AcpTurn('retryonly')
@@ -5091,7 +5132,7 @@ test('select clamps thought_level to live levelOption options, skips empty optio
           initialize: (request, wire) =>
             sendWireResult(request, wire, {
               protocolVersion: 1,
-              agentInfo: { name: 'clamp-fake', version: '1.5.18' },
+              agentInfo: { name: 'clamp-fake', version: '1.5.23' },
             }),
           'session/new': (request, wire) =>
             sendWireResult(request, wire, {
@@ -5357,7 +5398,7 @@ test('stream arriving during standalone warmup adopts the front instead of teari
         const handlers = {
           initialize: async () => ({
             protocolVersion: 1,
-            agentInfo: { name: 'Fake ACP', version: '1.5.18' },
+            agentInfo: { name: 'Fake ACP', version: '1.5.23' },
             agentCapabilities: { promptCapabilities: { image: true } },
           }),
           'session/new': () => sessionNewHandlers.shift()(),
@@ -5508,7 +5549,7 @@ test('unexpected ACP child exit during standalone warmup closes MCP bridge and c
                 id,
                 result: {
                   protocolVersion: 1,
-                  agentInfo: { name: 'Fake ACP', version: '1.5.18' },
+                  agentInfo: { name: 'Fake ACP', version: '1.5.23' },
                   agentCapabilities: { promptCapabilities: { image: true } },
                 },
               })}\n`,
@@ -5991,4 +6032,92 @@ test('explicit resetConversations, dispose, and binary upgrade delete dormant se
     false,
   )
   assert.match(rt3.prompts()[1].text, /<pi_history>/)
+})
+
+test('unknown-session -32002 on session/set_config_option or session/prompt marks the conversation dirty for rebuild', async (t) => {
+  const rt = makeRuntime(t)
+  const turn1 = await collect(
+    rt.runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'STALE-32002',
+      messages: [sys, user('u1', 'first turn')],
+    }),
+  )
+  const conv = rt.runtime.conversations.get('STALE-32002')
+  const originalSid = conv.sessionId
+  // Evict the session on the fake server side while the runtime still holds its id.
+  await rt.runtime.process.closeSession(originalSid)
+  await assert.rejects(
+    collect(
+      rt.runtime.stream({
+        model: 'gemini-4-carbon',
+        sessionId: 'STALE-32002',
+        messages: [
+          sys,
+          user('u1', 'first turn'),
+          assistantFrom('a1', turn1),
+          user('u2', 'triggers set_config_option -32002'),
+        ],
+      }),
+    ),
+    (err) => err?.code === 'SERVER' && /not found/i.test(err.message),
+  )
+  assert.equal(conv.dirty, true)
+
+  // Next turn must rebuild cleanly via session/new + replayPrompt.
+  const turn3 = await collect(
+    rt.runtime.stream({
+      model: 'gemini-4-carbon',
+      sessionId: 'STALE-32002',
+      messages: [
+        sys,
+        user('u1', 'first turn'),
+        assistantFrom('a1', turn1),
+        user('u2', 'recovered after set_config_option -32002'),
+      ],
+    }),
+  )
+  assert.notEqual(conv.sessionId, originalSid)
+  assert.equal(conv.dirty, false)
+  assert.match(rt.prompts()[1].text, /<pi_history>/)
+
+  // Same recovery path when session/prompt itself returns -32002 (same model, no set_config_option call).
+  const secondSid = conv.sessionId
+  await rt.runtime.process.closeSession(secondSid)
+  await assert.rejects(
+    collect(
+      rt.runtime.stream({
+        model: 'gemini-4-carbon',
+        sessionId: 'STALE-32002',
+        messages: [
+          sys,
+          user('u1', 'first turn'),
+          assistantFrom('a1', turn1),
+          user('u2', 'recovered after set_config_option -32002'),
+          assistantFrom('a2', turn3),
+          user('u3', 'triggers prompt -32002'),
+        ],
+      }),
+    ),
+    (err) => err?.code === 'SERVER' && /not found/i.test(err.message),
+  )
+  assert.equal(conv.dirty, true)
+
+  await collect(
+    rt.runtime.stream({
+      model: 'gemini-4-carbon',
+      sessionId: 'STALE-32002',
+      messages: [
+        sys,
+        user('u1', 'first turn'),
+        assistantFrom('a1', turn1),
+        user('u2', 'recovered after set_config_option -32002'),
+        assistantFrom('a2', turn3),
+        user('u3', 'recovered after prompt -32002'),
+      ],
+    }),
+  )
+  assert.notEqual(conv.sessionId, secondSid)
+  assert.equal(conv.dirty, false)
+  assert.match(rt.prompts()[2].text, /<pi_history>/)
 })

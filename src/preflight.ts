@@ -33,8 +33,8 @@ export { atomicWriteFile }
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'pi-bridge'
-/** Minimum official CLI version supported (`agy 1.5.18+`). */
-export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 18]
+/** Minimum official CLI version supported (`agy 1.5.23+`). */
+export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 23]
 
 /** Output of one finished helper command. */
 export interface CommandOutput {

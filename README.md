@@ -12,7 +12,7 @@ parallel tool calls.
 
 - Node.js >= 22.19.0.
 - Pi (`@earendil-works/pi-coding-agent`) 1.5.x.
-- The official `agy` CLI >= 1.5.18, signed in with your Google account.
+- The official `agy` CLI >= 1.5.23, signed in with your Google account.
   Run `agy` (or `agy acp --login` in headless/SSH terminals) to complete sign-in
   before using the extension.
 

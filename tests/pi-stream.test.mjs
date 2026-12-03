@@ -54,7 +54,7 @@ test('Pi to ACP tool loop, next turn, rewritten history, usage and images', asyn
   const runtime = new AntigravityRuntime({
     config: { ...defaults, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -387,7 +387,7 @@ test('a direct provider callback failure closes the runtime iterator and abandon
   const runtime = new AntigravityRuntime({
     config: { ...defaults, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -456,7 +456,7 @@ test('streamPi aligns prompt usage with live context occupancy, prevents false o
   const runtime = new AntigravityRuntime({
     config: { ...defaults, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -573,7 +573,7 @@ test('streamPi forwards xhigh and max reasoning levels and runtime clamps them t
   const runtime = new AntigravityRuntime({
     config: { ...defaults, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.18', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
