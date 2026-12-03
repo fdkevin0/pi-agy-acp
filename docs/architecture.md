@@ -223,14 +223,14 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 - Gates streaming reads with cached context window / positive `usage_update`
   checks and `(mtimeNs, size)` stamps across `.db`, `.db-wal`, and
   `.db-journal`. `gen_metadata.data` remains the authoritative per-model
-  `max_context_tokens` source in `agy` 1.5.18 because `usage_update.size` still
+  `max_context_tokens` source in `agy` 1.5.23 because `usage_update.size` still
   reports a fixed `1048576` rather than per-model limits. `gen_metadata` scans
   are bounded (`LIMIT 64`) and advance `metaFloorIdx` on mid-session model
   switches so prior context windows cannot bleed across models.
 - On `end_turn` and `refusal`, inspects the newest terminal `steps` row
   (`step_type = 17`, cross-checked against `step_type = 15` model reachability)
   to surface hidden API errors while preserving pure safety refusals. This
-  remains necessary in `agy` 1.5.18 because certain API errors (such as
+  remains necessary in `agy` 1.5.23 because certain API errors (such as
   `INVALID_ARGUMENT (code 400)` on malformed images) still complete
   `session/prompt` with `stopReason: "end_turn"`:
   - `QUOTA_EXHAUSTED` → `QUOTA` (extracts reset timestamp/delay)

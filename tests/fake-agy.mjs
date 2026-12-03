@@ -53,7 +53,7 @@ const MODELS = [
   { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
   { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
 ]
-// One entry per effort variant, matching live `agy 1.5.18` ACP session/new.
+// One entry per effort variant, matching live `agy 1.5.23` ACP session/new.
 const availableModels = () => [
   ...['gemini-4-neon', 'gemini-4-hydrogen'].flatMap((id) =>
     ['low', 'medium', 'high', 'xhigh'].map((level) => ({
@@ -407,14 +407,14 @@ async function runPrompt(s, text) {
       sessionUpdate: 'agent_message_chunk',
       content: {
         type: 'text',
-        text: '\n⚠ Your previous response was cut off because it exceeded the output token limit\n',
+        text: '\n⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\n',
       },
     })
     update(s.id, {
       sessionUpdate: 'agent_message_chunk',
       content: {
         type: 'text',
-        text: 'Please continue from where you left off, keeping your response shorter\nRetries remaining: 3\n',
+        text: 'Please keep your reasoning and response shorter.\nRetries remaining: 3\n',
       },
     })
   }
