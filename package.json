@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-acp",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "license": "MIT",
   "description": "Google Antigravity ACP provider extension for Pi Coding Agent",
