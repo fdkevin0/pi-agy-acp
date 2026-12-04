@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.7](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.6...v0.2.7) (2026-12-03)
+
+
+### Bug Fixes
+
+* **history:** split oversized opening instructions into prelude prompts ([#65](https://github.com/fdkevin0/pi-agy-acp/issues/65)) ([adebbb2](https://github.com/fdkevin0/pi-agy-acp/commit/adebbb2816901b8fe4f3b5f427ec9867026bd713))
+
 ## [0.2.6](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.5...v0.2.6) (2026-12-03)
 
 
