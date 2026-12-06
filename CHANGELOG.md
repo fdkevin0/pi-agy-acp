@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.9](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.8...v0.2.9) (2026-12-06)
+
+
+### Bug Fixes
+
+* **runtime:** harden residual lifecycle, error classification, and module boundaries ([#69](https://github.com/fdkevin0/pi-agy-acp/issues/69)) ([9e4ac7f](https://github.com/fdkevin0/pi-agy-acp/commit/9e4ac7fc4cc963f2a85873cf3c786587ba012e6f))
+
 ## [0.2.8](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.7...v0.2.8) (2026-12-06)
 
 
