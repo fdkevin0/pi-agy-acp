@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.8](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.7...v0.2.8) (2026-12-06)
+
+
+### Bug Fixes
+
+* **runtime:** unify error classification, session/turn state, and module naming ([#67](https://github.com/fdkevin0/pi-agy-acp/issues/67)) ([bc52ba9](https://github.com/fdkevin0/pi-agy-acp/commit/bc52ba9eabf08c3321d8cf9d5a642008c2e34070))
+
 ## [0.2.7](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.6...v0.2.7) (2026-12-03)
 
 
