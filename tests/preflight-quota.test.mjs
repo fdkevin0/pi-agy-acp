@@ -31,7 +31,7 @@ import {
   readSessionCursors,
   readSessionTurnData,
 } from '../src/session-db.ts'
-import { defaults } from '../src/config.ts'
+import { DEFAULT_CONFIG } from '../src/config.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import {
   ModelCatalog,
@@ -219,7 +219,7 @@ test('login logs scan tail 64 KiB first, fall back to head 64 KiB, and ignore bu
 test('quota discovers account once in parallel and status only reads local data', async (t) => {
   const home = isolateHome(t)
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, home: '' },
+    config: { ...DEFAULT_CONFIG, home: '' },
     spawnAcp() {
       throw new Error('Unexpected ACP startup')
     },
@@ -286,7 +286,7 @@ test('failed account discovery leaves quota usable, cleans startup, and attempts
   const home = isolateHome(t)
   let attempts = 0
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, home },
+    config: { ...DEFAULT_CONFIG, home },
     spawnAcp() {
       attempts++
       throw new Error('ACP unavailable')
@@ -395,7 +395,7 @@ test('quota reads without ACP startup, coalesces requests and preserves command 
       stderr: '',
     }
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command, home: root },
+    config: { ...DEFAULT_CONFIG, command, home: root },
     spawnAcp() {
       throw new Error('quota must not start ACP')
     },
@@ -1758,7 +1758,7 @@ test('defaultAgyHomes, syncOAuthToken, and accountInfo respect ANTIGRAVITY_CLI_H
   )
   process.env.ANTIGRAVITY_CLI_HOME = cliEnvDir
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, home: join(root, 'custom-pi-home') },
+    config: { ...DEFAULT_CONFIG, home: join(root, 'custom-pi-home') },
     spawnAcp() {
       throw new Error('Unexpected ACP startup')
     },
@@ -1904,7 +1904,7 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
     { id: 'model', options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }] },
   ])
   assert.equal(catalog.observeContextWindow('gemini-4-argon', 512_000), true)
-  assert.equal(catalog.observed, true)
+  assert.equal(catalog.isObserved(), true)
 
   // Atomic save leaves no temporary files behind and persists binaryFingerprint.
   assert.deepEqual(
@@ -1918,7 +1918,7 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   assert.equal(same.contextWindowFor('gemini-4-argon'), 512_000)
   assert.equal(same.hasFreshCache(), true)
   assert.equal(same.isCurrent(), true)
-  assert.equal(same.observed, false)
+  assert.equal(same.isObserved(), false)
 
   // Rewrite binary -> fingerprint changes -> reload invalidates contextWindows and cache freshness.
   writeFileSync(binPath, 'v2-longer-binary')
@@ -1926,7 +1926,7 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   assert.notEqual(fp2, fp1)
   const updated = new ModelCatalog(cachePath, fp2)
   assert.equal(updated.contextWindowFor('gemini-4-argon'), undefined)
-  assert.equal(updated.observed, false)
+  assert.equal(updated.isObserved(), false)
   assert.equal(updated.hasFreshCache(), false)
   assert.equal(updated.isCurrent(), false)
 
@@ -1938,7 +1938,7 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   // Live catalog syncBinaryFingerprint clears contextWindows and observed without forging fp2.
   assert.equal(catalog.syncBinaryFingerprint(fp2), true)
   assert.equal(catalog.contextWindowFor('gemini-4-argon'), undefined)
-  assert.equal(catalog.observed, false)
+  assert.equal(catalog.isObserved(), false)
   assert.equal(catalog.hasFreshCache(), false)
   assert.equal(catalog.isCurrent(), false)
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)

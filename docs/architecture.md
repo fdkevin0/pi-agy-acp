@@ -79,12 +79,13 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   - Completing (`end_turn`/`max_tokens`) while `waiting` fails with
     `PROVIDER_ERROR`; completing with only `unawaited`/`notified` entries appends
     an unretrieved-result note and finishes normally.
-  - `callDelivery` (`waiting` | `delivered`) guards against concurrent or
-    duplicate `pi_await_result` calls.
+  - `ToolCallEntry.delivery` (`idle` | `waiting` | `delivered`) inside
+    `AcpTurn.calls` guards against concurrent or duplicate `pi_await_result`
+    calls.
   - The MCP bridge passes a synchronous `commit(finalize)` callback into
-    `handleCall` so `deliverCallResult()` mutates `callDelivery`, relay state,
-    and deferred suffixes only while the SSE stream is still writable and
-    unaborted.
+    `handleCall` so `deliverCallResult()` mutates `ToolCallEntry.delivery`,
+    relay state, and deferred suffixes only while the SSE stream is still
+    writable and unaborted.
 - `max_tokens` auto-continues up to `longDecodeContinuations` (3) when not
   relaying, resetting per-segment usage counters. Transient `agy` retry and
   output-limit notices are suppressed and counted in `retryNotices`, while
@@ -120,10 +121,13 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 
 ## Session and process lifecycle
 
-- **Capacity and ephemeral sessions:** `capacityMutex` enforces
-  `maxLiveSessions` (16), evicting the oldest idle non-opening conversation
-  first and failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to avoid
-  parent/subagent deadlocks. Requests without a `sessionId` use ephemeral
+- **Capacity, atomic `LiveSession` state, and ephemeral sessions:** Each
+  conversation stores its live binding in an atomic `LiveSession` object
+  (`sessionId`, `tenantKey`, `tenantSecret`, `process`) so a conversation is
+  either bound to one complete session or cleanly unbound. `capacityMutex`
+  enforces `maxLiveSessions` (16), evicting the oldest idle non-opening
+  conversation first and failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to
+  avoid parent/subagent deadlocks. Requests without a `sessionId` use ephemeral
   `anon-*` keys torn down immediately after each idle step.
 - **Idle sweeper and `session/resume`:** Runs every 60 s (`.unref()`) with a
   monotonic delta capped at 120 s per tick for sleep resilience. Idle
@@ -176,6 +180,8 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 
 ### MCP HTTP/SSE bridge (`src/mcp-bridge.ts`)
 
+- Owns the centralized MCP bridge constants (`MCP_SERVER_NAME`,
+  `AGENT_TOOL_PREFIX`, `CALL_TOOL_NAME`, `AWAIT_TOOL_NAME`).
 - Binds `127.0.0.1` on an ephemeral port with per-session bearer credentials
   checked in constant time (`timingSafeEqual`).
 - Enforces Node HTTP parser deadlines of 10 s for headers and 30 s for
@@ -239,11 +245,13 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   remains necessary in `agy` 1.5.23 because certain API errors (such as
   `INVALID_ARGUMENT (code 400)` on malformed images) still complete
   `session/prompt` with `stopReason: "end_turn"`:
-  - `QUOTA_EXHAUSTED` → `QUOTA` (extracts reset timestamp/delay)
+  - `QUOTA_EXHAUSTED` / explicit quota exhaustion → `QUOTA` (extracts reset
+    timestamp/delay)
   - Thinking signature validation errors (`thinking.signature: Field required`
     or `Invalid \`signature\` in \`thinking\` block`) → `PROVIDER_ERROR` and
     marks the session dirty for rebuild
-  - `429` / `RESOURCE_EXHAUSTED` → `RATE_LIMIT`
+  - `429` / `RESOURCE_EXHAUSTED` (without explicit quota exhaustion) →
+    `RATE_LIMIT` (unified across both RPC `mapError()` and SQLite hidden errors)
   - `400` / `INVALID_ARGUMENT` (including malformed-image rejections) →
     `INVALID_REQUEST`
   - `404` / `NOT_FOUND` → `SERVER` if the model was reached, else
@@ -277,20 +285,25 @@ tool-heavy or continued turns:
 
 ## Quota reader and Pi stream contracts
 
-- **Quota reader (`src/quota.ts`):** Runs `agy usage --output-format json`
-  with closed `stdin`, a 1 MiB `stdout` cap, a 45 s timeout, and early abort if
-  `stderr` matches `Authentication required`. Uses a monotonic clock
-  (`performance.now()`) for its 2-minute TTL, filters `disabled === true`
-  buckets, and shares concurrent in-flight queries.
+- **Quota reader and model matching (`src/quota.ts`):** Runs
+  `agy usage --output-format json` with closed `stdin`, a 1 MiB `stdout` cap, a
+  45 s timeout, and early abort if `stderr` matches `Authentication required`.
+  Uses a monotonic clock (`performance.now()`) for its 2-minute TTL, filters
+  `disabled === true` buckets, shares concurrent in-flight queries, and owns
+  model-to-group quota matching (`quotaForModel`), leaving `src/format.ts`
+  focused on TUI notice formatting.
 - **Account email scan (`src/quota.ts`):** Checks `cli.log` plus the newest 10
   contained `log/cli-*.log` and `log/acp-server-*.log` files (newest-first,
   realpath-deduplicated), reading the tail 64 KiB first and falling back to the
   head 64 KiB when larger, cached for 10 s by path stat signatures.
-- **Warning keys and UI freshness (`index.ts`):** UI generation checks discard
-  stale background results; `model_select` retargets an in-flight settled check
-  when switching between `antigravity-acp` models. Low-quota warning keys
-  include group, bucket ID, window label, reset time, and threshold (`20` or
-  `5`).
+- **Warning keys, UI freshness, and reset coordination (`index.ts`):** Visual
+  status clearing (`clearStatusDisplay`) is decoupled from invalidating pending
+  async UI work (`invalidatePendingUi`), so intra-provider `model_select`
+  retargets an in-flight settled check while discarding stale `session_start`
+  or command updates. Low-quota warning keys include group, bucket ID, window
+  label, reset time, and threshold (`20` or `5`). `streamSimple` and network
+  `refreshModels` wait on an in-flight `/agy-acp reset` (abortable via
+  `signal`) before using the replacement active runtime.
 - **Pi stream hooks (`src/pi-stream.ts`):**
   - `onPayload` can replace the request (strictly validated; invalid shapes
     throw `INVALID_PAYLOAD`; `sessionId` and `signal` are always preserved;

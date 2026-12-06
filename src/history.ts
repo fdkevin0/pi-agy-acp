@@ -15,13 +15,7 @@ import type {
   GenerateOptions,
   RequestMessage,
 } from './protocol.ts'
-
-/** Server name under which Pi tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
-export const MCP_SERVER_NAME = 'pi'
-/** Agent-visible prefix of every Pi tool. */
-export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
-/** Fallback MCP tool name for invoking any Pi tool omitted from direct declarations. */
-export const CALL_TOOL_NAME = 'pi_call_tool'
+import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './mcp-bridge.ts'
 
 /**
  * Replay budget for `agy`, kept below its `64,000 * 3 = 192,000`
@@ -41,6 +35,10 @@ const HISTORY_OPEN = '<pi_history>\n'
 const HISTORY_CLOSE = '\n</pi_history>\n\n'
 /** Upper bound of the omission notice, reserved before history is selected. */
 const OMISSION_NOTICE_RESERVE_BYTES = 128
+const HISTORY_OVERHEAD_BYTES =
+  utf8Bytes(HISTORY_OPEN) +
+  utf8Bytes(HISTORY_CLOSE) +
+  OMISSION_NOTICE_RESERVE_BYTES
 
 /**
  * Live input for a rebuild whose trailing messages are all tool results (for
@@ -233,6 +231,33 @@ function promptBlocks(
   return blocks
 }
 
+function liveInputBlocks(input: readonly RequestMessage[]): AcpPromptBlock[] {
+  return input.length > 0
+    ? inputPrompt(input)
+    : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
+}
+
+function buildReplayPrompt(
+  history: readonly RequestMessage[],
+  preamble: string,
+  preambleBytes: number,
+  inputBlocks: readonly AcpPromptBlock[],
+  inputBytes: number,
+  maxBytes: number,
+): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = []
+  if (preamble.length > 0) blocks.push({ type: 'text', text: preamble })
+  if (history.length > 0) {
+    const text = historyTranscript(
+      history,
+      Math.max(0, maxBytes - preambleBytes - inputBytes - HISTORY_OVERHEAD_BYTES),
+    )
+    if (text.length > 0) blocks.push({ type: 'text', text })
+  }
+  blocks.push(...inputBlocks)
+  return blocks
+}
+
 /**
  * Build the prompt that (re)creates a session: harness system/tool instructions,
  * earlier history as transcript, and trailing input messages as live content.
@@ -258,32 +283,15 @@ export function replayPrompt(
     options.system ?? '',
     options.supplementalTools ?? [],
   )
-  const inputBlocks: AcpPromptBlock[] =
-    input.length > 0
-      ? inputPrompt(input)
-      : [{ type: 'text', text: EMPTY_INPUT_CONTINUATION }]
-  const blocks: AcpPromptBlock[] = []
-  if (preamble.length > 0) blocks.push({ type: 'text', text: preamble })
-  if (history.length > 0) {
-    const maxBytes = options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES
-    const preambleBytes = utf8Bytes(preamble)
-    const inputBytes = inputBlocks.reduce(
-      (total, block) =>
-        total + (block.type === 'text' ? utf8Bytes(block.text) : 0),
-      0,
-    )
-    const overhead =
-      utf8Bytes(HISTORY_OPEN) +
-      utf8Bytes(HISTORY_CLOSE) +
-      OMISSION_NOTICE_RESERVE_BYTES
-    const text = historyTranscript(
-      history,
-      Math.max(0, maxBytes - preambleBytes - inputBytes - overhead),
-    )
-    if (text.length > 0) blocks.push({ type: 'text', text })
-  }
-  blocks.push(...inputBlocks)
-  return blocks
+  const inputBlocks = liveInputBlocks(input)
+  return buildReplayPrompt(
+    history,
+    preamble,
+    utf8Bytes(preamble),
+    inputBlocks,
+    textBytes(inputBlocks),
+    options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES,
+  )
 }
 
 /**
@@ -309,16 +317,10 @@ export function openingPrompts(
     options.supplementalTools ?? [],
   )
   const maxBytes = options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES
-  const inputBlocks =
-    input.length > 0
-      ? inputPrompt(input)
-      : [{ type: 'text' as const, text: EMPTY_INPUT_CONTINUATION }]
-  const historyOverhead =
-    history.length > 0
-      ? utf8Bytes(HISTORY_OPEN) +
-        utf8Bytes(HISTORY_CLOSE) +
-        OMISSION_NOTICE_RESERVE_BYTES
-      : 0
+  const inputBlocks = liveInputBlocks(input)
+  const preambleBytes = utf8Bytes(preamble)
+  const inputBytes = textBytes(inputBlocks)
+  const historyOverhead = history.length > 0 ? HISTORY_OVERHEAD_BYTES : 0
   // Without history, avoid an extra prelude LLM round-trip while preamble + input still fit under agy's 192 KB cap.
   const singlePromptLimit =
     history.length > 0 || options.maxHistoryBytes !== undefined
@@ -326,10 +328,19 @@ export function openingPrompts(
       : Math.max(maxBytes, PRELUDE_CHUNK_BYTES)
   if (
     preamble.length === 0 ||
-    utf8Bytes(preamble) + textBytes(inputBlocks) + historyOverhead <=
-      singlePromptLimit
-  )
-    return [replayPrompt(history, input, options)]
+    preambleBytes + inputBytes + historyOverhead <= singlePromptLimit
+  ) {
+    return [
+      buildReplayPrompt(
+        history,
+        preamble,
+        preambleBytes,
+        inputBlocks,
+        inputBytes,
+        maxBytes,
+      ),
+    ]
+  }
   const parts = splitWithinBytes(preamble, PRELUDE_CHUNK_BYTES)
   const preludes = parts.map((text, index) => [
     {
@@ -339,7 +350,7 @@ export function openingPrompts(
   ])
   return [
     ...preludes,
-    replayPrompt(history, input, { maxHistoryBytes: maxBytes }),
+    buildReplayPrompt(history, '', 0, inputBlocks, inputBytes, maxBytes),
   ]
 }
 

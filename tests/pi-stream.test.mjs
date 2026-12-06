@@ -14,7 +14,7 @@ import {
   isRetryableAssistantError,
 } from '@earendil-works/pi-ai'
 import { calculateContextTokens } from '@earendil-works/pi-coding-agent'
-import { defaults } from '../src/config.ts'
+import { DEFAULT_CONFIG } from '../src/config.ts'
 import { spawnAcp } from '../src/host.ts'
 const fakeAgy = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
 const spawnFakeAcp = (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd)
@@ -52,7 +52,7 @@ async function result(runtime, ctx, opts = options, selectedModel = model) {
 test('Pi to ACP tool loop, next turn, rewritten history, usage and images', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-acp-'))
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -267,6 +267,42 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
   )
   assert.equal(mapError(new Error('rate limit reached')).code, 'RATE_LIMIT')
   assert.equal(
+    mapError(new Error('You have exceeded your current rate limit')).code,
+    'RATE_LIMIT',
+  )
+  assert.equal(
+    mapError(new Error('HTTP 429: You exceeded your API rate limit')).code,
+    'RATE_LIMIT',
+  )
+  assert.equal(
+    mapError(new Error('HTTP 429: You exceeded your per-minute rate limit'))
+      .code,
+    'RATE_LIMIT',
+  )
+  assert.equal(
+    mapError(new Error('context window limit reached')).code,
+    'CONTEXT_WINDOW_EXCEEDED',
+  )
+  assert.equal(
+    mapError(new Error('token limit reached')).code,
+    'CONTEXT_WINDOW_EXCEEDED',
+  )
+  assert.equal(mapError(new Error('RESOURCE_EXHAUSTED')).code, 'RATE_LIMIT')
+  assert.equal(
+    mapError(new Error('HTTP 429 RESOURCE_EXHAUSTED: reason=QUOTA_EXHAUSTED'))
+      .code,
+    'QUOTA',
+  )
+  assert.equal(
+    mapError(new Error('5-hour usage limit reached')).code,
+    'QUOTA',
+  )
+  assert.equal(
+    mapError(new Error('429 RESOURCE_EXHAUSTED: 5-hour usage limit reached'))
+      .code,
+    'QUOTA',
+  )
+  assert.equal(
     mapError(
       new JsonRpcRemoteError('session/prompt', {
         code: -32000,
@@ -385,7 +421,7 @@ test('an initial aborted finish does not report a synthetic successful response'
 test('a direct provider callback failure closes the runtime iterator and abandons its turn', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-callback-'))
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -454,7 +490,7 @@ test('onPayload preserves routing metadata, inherits omitted tools, keeps empty 
 test('streamPi aligns prompt usage with live context occupancy, prevents false overflow, and preserves genuine overflow and raw lastTurn accounting', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-usage-cost-'))
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -571,7 +607,7 @@ test('streamPi forwards xhigh and max reasoning levels and runtime clamps them t
 
   const home = mkdtempSync(join(tmpdir(), 'pi-effort-clamp-'))
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },

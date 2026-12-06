@@ -27,12 +27,12 @@ import {
   MAX_EAGER_BRIDGE_TOOL_BYTES,
 } from '../src/mcp-bridge.ts'
 import { JsonRpcPeer } from '../src/jsonrpc.ts'
-import { defaults } from '../src/config.ts'
+import { DEFAULT_CONFIG } from '../src/config.ts'
 import { VERSION } from '../src/version.ts'
 import { AcpProcess } from '../src/acp-process.ts'
 import {
   AcpTurn,
-  classifyOutputLimitNotice,
+  classifyAgentRetryNotice,
   pumpStep,
   structuredToolMeta,
   toTokenUsage,
@@ -54,6 +54,24 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fake = join(here, 'fake-agy.mjs')
+
+function attachTestSession(conv, proc, sessionId) {
+  conv.session = {
+    sessionId,
+    process: proc,
+    tenantKey: `tenant-${sessionId}`,
+    tenantSecret: `secret-${sessionId}`,
+    configOptions: [],
+    advertisedTools: [],
+    advertisedToolDigests: new Map(),
+    knownTools: new Map(),
+    reportedToolCalls: new Map(),
+    model: undefined,
+    effort: undefined,
+    metaFloorIdx: 0,
+    lastDbStamp: undefined,
+  }
+}
 
 function readJsonl(path) {
   return existsSync(path)
@@ -198,7 +216,7 @@ test('warmup retries failed discovery and cleans artifacts even if session close
   const results = await Promise.allSettled([runtime.warmup(), runtime.warmup()])
   assert.equal(opening.mock.callCount(), 1)
   assert.ok(results.every((result) => result.status === 'rejected'))
-  assert.equal(runtime.catalog.observed, false)
+  assert.equal(runtime.catalog.isObserved(), false)
   opening.mock.restore()
   let id
   t.mock.method(proc, 'newSession', async (...args) => {
@@ -222,9 +240,9 @@ test('resetSession removes closed session files after acknowledgement and preser
   await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'RESET-FILES', messages: [sys, user('RESET-FILES', 'hello')] }))
   await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'KEEP-FILES', messages: [sys, user('KEEP-FILES', 'hello')] }))
   const conv = runtime.conversations.get('RESET-FILES')
-  const keep = runtime.conversations.get('KEEP-FILES').sessionId
-  const id = conv.sessionId
-  const proc = conv.process
+  const keep = runtime.conversations.get('KEEP-FILES').session.sessionId
+  const id = conv.session.sessionId
+  const proc = conv.session.process
   const closing = Promise.withResolvers()
   const closeSession = proc.closeSession.bind(proc)
   let closed
@@ -233,7 +251,7 @@ test('resetSession removes closed session files after acknowledgement and preser
     return closed
   })
   const resetting = runtime.resetSession(conv)
-  assert.equal(conv.sessionId, undefined)
+  assert.equal(conv.session, undefined)
   assert.equal(existsSync(join(home, 'agy', 'conversations', `${id}.db`)), true)
   closing.resolve()
   await closed
@@ -311,7 +329,7 @@ test('light conversation reset releases sessions and their files while keeping t
   const preflight = runtime.preflight
   const catalog = runtime.catalog
   const quota = runtime.quota
-  const id = runtime.conversations.get('LIGHT').sessionId
+  const id = runtime.conversations.get('LIGHT').session.sessionId
   await runtime.resetConversations()
   assert.equal(runtime.status().liveSessions, 0)
   assert.equal(runtime.tenants.size, 0)
@@ -327,7 +345,7 @@ test('light conversation reset releases sessions and their files while keeping t
   assert.equal(runtime.quota, quota)
   await collect(runtime.stream(request))
   assert.equal(inits().length, 1)
-  assert.notEqual(runtime.conversations.get('LIGHT').sessionId, id)
+  assert.notEqual(runtime.conversations.get('LIGHT').session.sessionId, id)
 })
 
 const sys = {
@@ -793,7 +811,7 @@ test('cancellation while waiting for ownership releases only the acquired sessio
   const conv = runtime.conversations.get(request.sessionId)
   const oldTurn = conv.turn
   const otherTurn = runtime.conversations.get('other-owner').turn
-  const waitingCall = [...oldTurn.calls.values()][0]
+  const waitingCall = [...oldTurn.calls.values()][0].call
   const release = await runtime.mutex.acquire(request.sessionId)
   const entered = deferred()
   const acquire = runtime.mutex.acquire.bind(runtime.mutex)
@@ -810,8 +828,8 @@ test('cancellation while waiting for ownership releases only the acquired sessio
   release()
   assert.equal(finishOf(await pending).reason.kind, 'aborted')
   assert.equal(conv.turn, undefined)
-  assert.equal(conv.opening, false)
-  assert.equal(conv.dirty, true)
+  assert.equal(conv.inUse, false)
+  assert.equal(conv.needsRebuild, true)
   assert.equal((await waitingCall.result.promise).isError, true)
   assert.equal(runtime.conversations.get('other-owner').turn, otherTurn)
 })
@@ -916,8 +934,8 @@ async function assertCancelledSettlement(t, promptFn, expectedPrompts, settle) {
     cancel: () => {},
   }
   promptFn(proc.prompt, pending)
-  runtime.process = conv.process = proc
-  conv.sessionId = 'settlement'
+  runtime.process = proc
+  attachTestSession(conv, proc, 'settlement')
   runtime.startPrompt(conv, turn, proc, [])
   const controller = new AbortController()
   const stream = runtime.pump(
@@ -946,7 +964,7 @@ async function assertCancelledSettlement(t, promptFn, expectedPrompts, settle) {
     'text',
     'settlement does not depend on draining output',
   )
-  assert.equal(conv.dirty, true)
+  assert.equal(conv.needsRebuild, true)
   assert.equal(conv.turn, undefined)
 }
 
@@ -1601,7 +1619,7 @@ test('permission requests naming another session are refused', async (t) => {
       messages: [sys, user('u1', 'hello')],
     }),
   )
-  const s26Id = adapter.conversations.get('S26').sessionId
+  const s26Id = adapter.conversations.get('S26').session.sessionId
   const step = await collect(
     adapter.stream({
       provider: 'antigravity',
@@ -2672,11 +2690,11 @@ async function assertWireRecovery(fixture, request) {
   assert.equal(finishOf(next).reason.kind, 'stop')
   assert.equal(spawnAcp.mock.callCount(), 2)
   const replacement = runtime.conversations.get(request.sessionId)
-  assert.equal(replacement.process, runtime.process)
-  assert.equal(replacement.process.alive, true)
-  assert.equal(replacement.sessionId, 'late-2')
+  assert.equal(replacement.session.process, runtime.process)
+  assert.equal(replacement.session.process.alive, true)
+  assert.equal(replacement.session.sessionId, 'late-2')
   assert.equal(runtime.tenants.size, 1)
-  assert.equal(replacement.process.listeners.size, 1)
+  assert.equal(replacement.session.process.listeners.size, 1)
 }
 
 async function assertSessionReplyLoss(t, action) {
@@ -2686,7 +2704,7 @@ async function assertSessionReplyLoss(t, action) {
   const request = { model: 'gemini-4-argon', sessionId: 'owner', messages: [sys, user('u1', 'hello')] }
   await assertWireLoss(fixture, old, request)
   assert.equal(existsSync(join(home, 'agy', 'conversations', 'late-1.db')), false)
-  assert.equal(runtime.catalog.observed, false)
+  assert.equal(runtime.catalog.isObserved(), false)
   assert.equal(runtime.catalog.tier(), undefined)
   assert.equal(existsSync(join(home, 'catalog.json')), false)
   await assertWireRecovery(fixture, request)
@@ -2834,7 +2852,7 @@ test('dispose drains discovery and discards its late catalog result', async (t) 
   const disposal = runtime.dispose()
   resume.resolve()
   await Promise.all([warmup, disposal])
-  assert.equal(runtime.catalog.observed, false)
+  assert.equal(runtime.catalog.isObserved(), false)
   assert.equal(proc.alive, false)
   assert.equal(proc.listeners.size, 0)
   assert.equal(runtime.bridge.server, undefined)
@@ -2892,7 +2910,7 @@ test('parked cancellation settles bridge calls and releases capacity without a f
   await collect(runtime.stream(request))
   const conv = runtime.conversations.get(request.sessionId)
   const turn = conv.turn
-  const pending = [...turn.calls.values()]
+  const pending = [...turn.calls.values()].map((e) => e.call)
   assert.equal(pending.length, 1)
   controller.abort()
   assert.equal(runtime.status().activeTurns, 0)
@@ -2909,7 +2927,7 @@ test('tool-result microtask cancellation finishes aborted and recovers capacity'
   const first = await collect(runtime.stream(request))
   const conv = runtime.conversations.get(request.sessionId)
   const turn = conv.turn
-  const [call] = turn.pendingCalls.values()
+  const [call] = [...turn.calls.values()].filter((e) => e.pending).map((e) => e.call)
   // Resolve the tool first, then abort before the resuming caller's next microtask.
   const cancelled = call.result.promise.then(() => controller.abort())
   const chunks = await collect(runtime.stream({ ...request, messages: [
@@ -2952,7 +2970,7 @@ test('early iterator closure abandons a running turn before its first tool call'
   assert.equal(runtime.status().activeTurns, 0)
   assert.equal(turn.cancellation.signal.aborted, true)
   assert.equal(turn.releaseSignal, undefined)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
 })
 
 test('early iterator closure at the handoff finish abandons its tool waiter', async (t) => {
@@ -2962,11 +2980,11 @@ test('early iterator closure at the handoff finish abandons its tool waiter', as
   const before = await Promise.all([stream.next(), stream.next(), stream.next(), stream.next(), stream.next(), stream.next(), stream.next()])
   assert.equal(before.at(-1).value.reason.kind, 'tool-calls')
   const turn = runtime.conversations.get('closed').turn
-  const [call] = turn.calls.values()
+  const [call] = [...turn.calls.values()].map((e) => e.call)
   await stream.return()
   assert.equal(runtime.status().activeTurns, 0)
   assert.equal((await call.result.promise).isError, true)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal(turn.releaseSignal, undefined)
 })
 
@@ -3006,7 +3024,7 @@ test('a parked tool survives sweeping regardless of elapsed idle time and resume
   const request = { model: 'gemini-4-argon', sessionId: 'long-tool', tools: [bash], messages: [sys, user('u1', 'CALL bash {"command":"long"}')] }
   const first = await collect(runtime.stream(request))
   const conv = runtime.conversations.get(request.sessionId)
-  conv.lastUsed = 0
+  conv.lastUsedMs = 0
   runtime.sweep()
   assert.equal(runtime.conversations.get(request.sessionId), conv)
   const next = await collect(runtime.stream({ ...request, messages: [...request.messages, assistantFrom('a1', first), tool('t1', callsOf(first)[0].id, 'finished')] }))
@@ -3020,7 +3038,7 @@ test('settling a session wakes a pending MCP await-result handler', async (t) =>
     messages: [sys, user('u1', 'CALL bash {"command":"long"}')] }
   const chunks = await collect(runtime.stream(request))
   const conv = runtime.conversations.get(request.sessionId)
-  const waiter = runtime.callTool({ tenantKey: conv.tenantKey, name: 'pi_await_result',
+  const waiter = runtime.callTool({ tenantKey: conv.session.tenantKey, name: 'pi_await_result',
     arguments: { call_id: callsOf(chunks)[0].id }, signal: new AbortController().signal })
   runtime.settleSession(request.sessionId)
   assert.equal((await waiter).isError, true)
@@ -3049,7 +3067,7 @@ test('late session callbacks and old signals cannot modify a replacement ACP ses
   callbacks[0].onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'stale', kind: 'execute' })
   assert.equal(conv.turn, replacement)
   assert.equal(replacement.events.size, queued)
-  assert.equal(conv.reportedToolCalls.has('stale'), false)
+  assert.equal(conv.session.reportedToolCalls.has('stale'), false)
   assert.deepEqual(callbacks[0].onPermission({}), { outcome: 'cancelled' })
 })
 
@@ -3080,7 +3098,7 @@ async function prepareToolContinuation(fixture) {
   request.messages = [sys, user('u1', 'CALL bash {"command":"long"}')]
   const first = await collect(runtime.stream(request))
   const turn = runtime.conversations.get(request.sessionId).turn
-  const [call] = turn.pendingCalls.values()
+  const [call] = [...turn.calls.values()].filter((e) => e.pending).map((e) => e.call)
   turn.finished = true
   request.messages.push(assistantFrom('a1', first), tool('t1', call.id, 'done'))
 }
@@ -3124,8 +3142,8 @@ test('process loss releases parked ownership and its waiter', async (t) => {
     messages: [sys, user('u1', 'CALL bash {"command":"long"}')] }
   await collect(runtime.stream(request))
   const conv = runtime.conversations.get(request.sessionId), turn = conv.turn
-  const [call] = turn.calls.values()
-  conv.process.stop()
+  const [call] = [...turn.calls.values()].map((e) => e.call)
+  conv.session.process.stop()
   assert.equal(conv.turn, undefined)
   assert.equal(turn.cancellation.signal.aborted, false)
   assert.equal(turn.releaseSignal, undefined)
@@ -3142,7 +3160,7 @@ test('process loss keeps a running failure distinct from abort and recovers capa
   const stream = runtime.stream(request)
   await stream.next()
   const conv = runtime.conversations.get(request.sessionId), turn = conv.turn
-  conv.process.stop()
+  conv.session.process.stop()
   assert.equal(conv.turn, undefined)
   assert.equal(turn.cancellation.signal.aborted, false)
   assert.equal(turn.releaseSignal, undefined)
@@ -3183,7 +3201,7 @@ test('conversation ownership lasts through asynchronous step cleanup', async (t)
   }
   const second = await collect(runtime.stream({ ...request, sessionId: 'second' }))
   assert.equal(finishOf(second).reason.kind, 'stop')
-  assert.equal(runtime.conversations.get('second').process, runtime.process)
+  assert.equal(runtime.conversations.get('second').session.process, runtime.process)
 })
 
 test('process exit during tool block-start rejects the handoff and recovers capacity', async (t) => {
@@ -3196,8 +3214,8 @@ test('process exit during tool block-start rejects the handoff and recovers capa
   assert.equal(before.at(-1).value.blockType, 'tool-call')
   const conv = runtime.conversations.get('exit-handoff')
   const turn = conv.turn
-  const [call] = turn.calls.values()
-  const proc = conv.process
+  const [call] = [...turn.calls.values()].map((e) => e.call)
+  const proc = conv.session.process
   const exited = new Promise(resolve => proc.onExit(resolve))
   proc.child.terminate()
   await exited
@@ -3205,7 +3223,7 @@ test('process exit during tool block-start rejects the handoff and recovers capa
   await assert.rejects(stream.next(), { code: 'TRANSPORT', message: /process exited/ })
   assert.equal((await stream.next()).done, true)
   assert.equal(turn.toolSteps, 0)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal(turn.releaseSignal, undefined)
   assert.equal((await call.result.promise).isError, true)
   assert.equal(runtime.status().lastTurn.outcome, 'error')
@@ -3219,8 +3237,7 @@ test('process exit during tool batching rejects before emission and recovers cap
   const { runtime } = makeRuntime(t, { config: { maxLiveSessions: 1 } })
   const proc = await runtime.ensureReady()
   const conv = runtime.createConversation('exit-batch')
-  conv.process = proc
-  conv.sessionId = 'exit-batch'
+  attachTestSession(conv, proc, 'exit-batch')
   const turn = conv.turn = new AcpTurn('batch')
   const call = turn.park('bash', {})
   const wait = t.mock.method(turn.events, 'wait', turn.events.wait.bind(turn.events))
@@ -3230,7 +3247,7 @@ test('process exit during tool batching rejects before emission and recovers cap
   assert.equal(wait.mock.calls[1].arguments[1], runtime.host.config.parkSettleMs)
   assert.equal((await stream.next()).done, true)
   assert.equal(turn.toolSteps, 0)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal((await call.result.promise).isError, true)
   assert.equal(runtime.status().lastTurn.outcome, 'error')
   const second = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'second',
@@ -3258,8 +3275,7 @@ async function assertTerminalBoundary(t, seed, advance, expectedType, toolSteps 
   const { runtime } = makeRuntime(t)
   const proc = await runtime.ensureReady()
   const conv = runtime.createConversation('boundary')
-  conv.process = proc
-  conv.sessionId = 'boundary'
+  attachTestSession(conv, proc, 'boundary')
   const turn = conv.turn = new AcpTurn('boundary')
   const assertWaiters = seed(turn)
   const stream = runtime.pump(conv, turn, proc, { model: 'test' }, 'high')
@@ -3271,7 +3287,7 @@ async function assertTerminalBoundary(t, seed, advance, expectedType, toolSteps 
   await assert.rejects(stream.next(), { code: 'TRANSPORT' })
   assert.equal((await stream.next()).done, true)
   assert.equal(runtime.status().lastTurn.outcome, 'error')
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal(conv.turn, undefined)
   await assertWaiters()
   assert.equal(turn.toolSteps, toolSteps)
@@ -3298,7 +3314,7 @@ async function assertFailureFirst(seed) {
   controller.abort()
   await assert.rejects(stream.next(), value => value === error)
   assert.equal(turn.cancellation.signal.aborted, false)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   await assertWaiters()
 }
 
@@ -3312,7 +3328,7 @@ async function assertCancellationFirst(seed) {
   const chunks = await collect(stream)
   assert.equal(chunks.length, 1)
   assert.equal(finishOf(chunks).reason.kind, 'aborted')
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   await assertWaiters()
 }
 
@@ -3323,8 +3339,7 @@ test('terminal failure in the generator delivery microtask precedes runtime acco
   const { runtime } = makeRuntime(t)
   const proc = await runtime.ensureReady()
   const conv = runtime.createConversation('delivery-gap')
-  conv.process = proc
-  conv.sessionId = 'delivery-gap'
+  attachTestSession(conv, proc, 'delivery-gap')
   const turn = conv.turn = new AcpTurn('delivery-gap')
   const call = turn.park('bash', {})
   const stream = runtime.pump(conv, turn, proc, { model: 'test' }, 'high')
@@ -3351,8 +3366,7 @@ test('obsolete process and prompt callbacks cannot poison a replacement turn', a
   oldProc.stop()
   const proc = await runtime.ensureReady()
   const conv = runtime.createConversation('replacement-terminal')
-  conv.process = proc
-  conv.sessionId = 'replacement-terminal'
+  attachTestSession(conv, proc, 'replacement-terminal')
   const old = conv.turn = new AcpTurn('old')
   runtime.dropTurn(conv, 'replaced')
   const replacement = conv.turn = new AcpTurn('new')
@@ -3383,7 +3397,7 @@ test('terminal failure during a long-decode continuation retains its original re
   await turn.promptSettled
   await assert.rejects(next, value => value === error)
   assert.equal(turn.toolSteps, 0)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal((await call.result.promise).isError, true)
   assert.equal(turn.cancellation.signal.aborted, false)
 })
@@ -3402,7 +3416,7 @@ test('synchronous continuation failure preserves the first terminal event', asyn
     } }, undefined)
   await assert.rejects(stream.next(), error => error === original)
   assert.equal((await call.result.promise).isError, true)
-  assert.equal(turn.pendingCalls.size, 0)
+  assert.equal(turn.pendingCallCount, 0)
   assert.equal(turn.toolSteps, 0)
 })
 
@@ -3453,8 +3467,8 @@ test('parked-turn model or effort change abandons the old turn and rebuilds on t
   assert.equal(entries[1].model, 'claude-opus-5-5')
   assert.equal(entries[1].level, 'low')
   const conv = runtime.conversations.get('switch-parked')
-  assert.equal(conv.model, 'claude-opus-5-5')
-  assert.equal(conv.effort, 'low')
+  assert.equal(conv.session.model, 'claude-opus-5-5')
+  assert.equal(conv.session.effort, 'low')
 })
 
 test('multi-call relay preserves buffered output once all relayed calls are awaited', async () => {
@@ -3590,8 +3604,8 @@ test('partial parallel relay delivery releases buffering, attaches deferred suff
   assert.deepEqual(callsOf(step2b).map((c) => c.id), [c4.id])
   turn.markRelayed(c3.id)
   turn.markRelayed(c4.id)
-  turn.pendingCalls.set(c3.id, c3)
-  turn.pendingCalls.set(c4.id, c4)
+  turn.markPending(c3.id)
+  turn.markPending(c4.id)
   turn.deliverToolResults(
     new Map([
       [c3.id, { content: [{ type: 'text', text: 'res-c' }] }],
@@ -3705,7 +3719,7 @@ test('moving on to a new tool call after relay streams later steps live, preserv
   )
   assert.equal(finishOf(step3).reason.kind, 'stop')
   assert.equal(adapter.status().lastTurn.outcome, 'completed')
-  assert.equal(conv.dirty, false)
+  assert.equal(conv.needsRebuild, false)
 })
 
 test('following the completed-relay harness note recovers the original tool result with no disclaimer', async (t) => {
@@ -4300,7 +4314,7 @@ test('binary fingerprint change invalidates cached contextWindows and forces war
     }),
   )
   assert.equal(runtime.contextWindowFor('gemini-4-argon'), 512_000)
-  assert.equal(runtime.catalog.observed, true)
+  assert.equal(runtime.catalog.isObserved(), true)
   const saved = JSON.parse(readFileSync(join(home, 'catalog.json'), 'utf8'))
   assert.equal(typeof saved.binaryFingerprint, 'string')
   assert.equal(mcps().length, 1)
@@ -4413,95 +4427,99 @@ test('select handles models and efforts advertised inside grouped configOptions'
 
 test('AGY internal retry notices (stream interrupted, empty output, problem retries) are filtered without setting turn.produced', async () => {
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice('⚠ API error (attempt 1): request failed: EOF'),
+    'drop',
+  )
+  assert.equal(
+    classifyAgentRetryNotice(
       'The stream was interrupted. Please continue the task you were working on.',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice('The stream was interrupted.'),
+    classifyAgentRetryNotice('The stream was interrupted.'),
     'hold',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       '⚠ Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\nRetries remaining: 2',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice('There was a problem communicating with backend.'),
+    classifyAgentRetryNotice('There was a problem communicating with backend.'),
     'hold',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'There was a problem communicating with backend.\nRetries remaining: 2',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'There was a problem communicating with backend.\nRetries remaining: 0',
     ),
     'emit',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       '⚠ Error: model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again\nRetries remaining: 0',
     ),
     'emit',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'The stream was interrupted. Please continue the task you were working on.\nRetries remaining: 0',
     ),
     'emit',
   )
-  assert.equal(classifyOutputLimitNotice('Retries remaining: 0'), 'emit')
-  assert.equal(classifyOutputLimitNotice('Retries remaining: 1'), 'drop')
-  assert.equal(classifyOutputLimitNotice('Retries remaining:'), 'hold')
+  assert.equal(classifyAgentRetryNotice('Retries remaining: 0'), 'emit')
+  assert.equal(classifyAgentRetryNotice('Retries remaining: 1'), 'drop')
+  assert.equal(classifyAgentRetryNotice('Retries remaining:'), 'hold')
   // agy 1.5.23+ discarded-attempt & combined reasoning+output limit notices.
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       '⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.',
     ),
     'hold',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       '⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\nPlease keep your reasoning and response shorter.\nRetries remaining: 2',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'Please keep your reasoning and response shorter.',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice('Please keep your reasoning'),
+    classifyAgentRetryNotice('Please keep your reasoning'),
     'hold',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'A response attempt was discarded due to a generation error',
     ),
     'hold',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'A response attempt was discarded due to a generation error\nRetries remaining: 1',
     ),
     'drop',
   )
   assert.equal(
-    classifyOutputLimitNotice(
+    classifyAgentRetryNotice(
       'A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\nPlease keep your reasoning and response shorter.\nRetries remaining: 0',
     ),
     'emit',
@@ -4872,8 +4890,8 @@ test('streaming usage_update skips SQLite when contextWindow is cached and used 
   assert.equal(finishOf(turn2Step1).reason.kind, 'tool-calls')
   assert.equal(runtime.contextWindowFor('gemini-4-argon'), 512_000)
   const conv = runtime.conversations.get('S-STREAM-GATE')
-  assert.equal(conv.turn.contextUsed, 848)
-  assert.equal(conv.turn.estimatedContextUsed, undefined)
+  assert.equal(conv.turn.contextTokens, 848)
+  assert.equal(conv.turn.estimatedContextTokens, undefined)
 
   const [call2] = callsOf(turn2Step1)
   const turn2Step2 = await collect(
@@ -4915,7 +4933,7 @@ test('streaming usage_update skips SQLite when contextWindow is cached and used 
   )
   assert.equal(finishOf(turn3Step1).reason.kind, 'tool-calls')
   assert.equal(runtime.contextWindowFor('gemini-4-argon'), 777_777)
-  assert.equal(conv.turn.estimatedContextUsed, 6543)
+  assert.equal(conv.turn.estimatedContextTokens, 6543)
 
   const [call3] = callsOf(turn3Step1)
   const turn3Step2 = await collect(
@@ -4944,8 +4962,8 @@ test('atomic MCP commit and same-tick abort guard preserve deferred suffix and u
   turn.bindPrompt(prompt.promise)
   const c1 = turn.park('bash', { command: 'a' })
   const c2 = turn.park('bash', { command: 'b' })
-  turn.pendingCalls.set(c1.id, c1)
-  turn.pendingCalls.set(c2.id, c2)
+  turn.markPending(c1.id)
+  turn.markPending(c2.id)
   turn.markRelayed(c1.id)
   turn.markRelayed(c2.id)
   turn.deliverToolResults(
@@ -5000,7 +5018,7 @@ test('concurrent pi_await_result is rejected without mutating relays and waiter 
   // Concurrent pi_await_result while invokeTool is actively waiting.
   const invokeCtrl = new AbortController()
   const invokePromise = turn.invokeTool('bash', { command: 'slow' }, 60_000, invokeCtrl.signal)
-  const [call] = [...turn.calls.values()]
+  const [call] = [...turn.calls.values()].map((e) => e.call)
   const dupWhileInvoke = await turn.awaitRelayedCall(call.id, 60_000, new AbortController().signal)
   assert.deepEqual(dupWhileInvoke, {
     content: [{ type: 'text', text: `Tool call ${call.id} is already being awaited.` }],
@@ -5025,7 +5043,7 @@ test('concurrent pi_await_result is rejected without mutating relays and waiter 
   // Aborting wait1 releases waiter slot; next await succeeds when result arrives.
   wait1Ctrl.abort()
   assert.equal((await wait1).isError, true)
-  turn.pendingCalls.set(call.id, call)
+  turn.markPending(call.id)
   turn.deliverToolResults(new Map([[call.id, { content: [{ type: 'text', text: 'done' }] }]]), '')
   const finalResult = await turn.awaitRelayedCall(call.id, 60_000, new AbortController().signal)
   assert.deepEqual(finalResult, { content: [{ type: 'text', text: 'done' }] })
@@ -5181,7 +5199,7 @@ test('select clamps thought_level to live levelOption options, skips empty optio
     ['model', 'gemini-4-argon'],
     ['thought_level', 'high'],
   ])
-  assert.equal(runtime.conversations.get('S-CLAMP').effort, 'high')
+  assert.equal(runtime.conversations.get('S-CLAMP').session.effort, 'high')
   assert.equal(runtime.catalog.list().some((m) => m.id === 'newly-added-model'), true)
   assert.ok(modelChanges >= 2)
 
@@ -5221,7 +5239,7 @@ test('reconcileBinaryFingerprint resets state to idle, cleans session artifacts,
     }),
   )
   const conv = runtime.conversations.get('S-RECONCILE')
-  const oldSessionId = conv.sessionId
+  const oldSessionId = conv.session.sessionId
   assert.equal(typeof oldSessionId, 'string')
   assert.equal(existsSync(join(home, 'agy', 'conversations', `${oldSessionId}.db`)), true)
   assert.equal(runtime.status().state, 'ready')
@@ -5233,8 +5251,8 @@ test('reconcileBinaryFingerprint resets state to idle, cleans session artifacts,
 
   assert.equal(runtime.status().state, 'idle')
   assert.equal(runtime.status().liveSessions, 0)
-  assert.equal(conv.sessionId, undefined)
-  assert.equal(conv.dirty, true)
+  assert.equal(conv.session, undefined)
+  assert.equal(conv.needsRebuild, true)
   assert.equal(existsSync(join(home, 'agy', 'conversations', `${oldSessionId}.db`)), false)
   assert.equal(existsSync(join(home, 'agy', 'brain', oldSessionId)), false)
 })
@@ -5340,7 +5358,7 @@ test('standalone warmup stops its temporary process after discovery and warm dis
   let spawnCalls = 0
   let commandCalls = 0
   const second = new AntigravityRuntime({
-    config: { ...defaults, command: fake, home },
+    config: { ...DEFAULT_CONFIG, command: fake, home },
     spawnAcp: () => {
       spawnCalls++
       throw new Error('unexpected spawn on warm cache')
@@ -5661,7 +5679,7 @@ test('resetConversations returns cleanly when racing with dispose and answerPerm
   assert.ok(conv)
   assert.deepEqual(
     runtime.answerPermission(conv, {
-      sessionId: conv.sessionId,
+      sessionId: conv.session.sessionId,
       options: null,
     }),
     { outcome: 'cancelled' },
@@ -5692,7 +5710,7 @@ test('idle sweep + front reap resumes session via session/resume with fresh MCP 
   )
   const proc1 = runtime.process
   const proc1Exited = new Promise((resolve) => proc1.onExit(resolve))
-  const sessionId1 = runtime.conversations.get('RESUME-1').sessionId
+  const sessionId1 = runtime.conversations.get('RESUME-1').session.sessionId
   const dbPath = join(home, 'agy', 'conversations', `${sessionId1}.db`)
   assert.equal(existsSync(dbPath), true)
 
@@ -5723,7 +5741,7 @@ test('idle sweep + front reap resumes session via session/resume with fresh MCP 
     }),
   )
   assert.notEqual(runtime.process, proc1)
-  assert.equal(runtime.conversations.get('RESUME-1').sessionId, sessionId1)
+  assert.equal(runtime.conversations.get('RESUME-1').session.sessionId, sessionId1)
 
   const mcpEntries = mcps()
   assert.equal(mcpEntries.length, 2)
@@ -5761,7 +5779,7 @@ test('session/resume falls back to session/new + replayPrompt and cleans artifac
   )
   const proc1 = rt1.runtime.process
   const proc1Exited = new Promise((resolve) => proc1.onExit(resolve))
-  const sid1 = rt1.runtime.conversations.get('FALLBACK-32603').sessionId
+  const sid1 = rt1.runtime.conversations.get('FALLBACK-32603').session.sessionId
   clock1 += 60_000
   rt1.runtime.sweep()
   clock1 += 60_000
@@ -5814,7 +5832,7 @@ test('session/resume falls back to session/new + replayPrompt and cleans artifac
   )
   const proc2 = rt2.runtime.process
   const proc2Exited = new Promise((resolve) => proc2.onExit(resolve))
-  const sid2 = rt2.runtime.conversations.get('FALLBACK-32002').sessionId
+  const sid2 = rt2.runtime.conversations.get('FALLBACK-32002').session.sessionId
   clock2 += 60_000
   rt2.runtime.sweep()
   clock2 += 60_000
@@ -5843,7 +5861,7 @@ test('session/resume falls back to session/new + replayPrompt and cleans artifac
     warnings2.some((w) => w.includes('session/resume failed')),
     true,
   )
-  assert.notEqual(rt2.runtime.conversations.get('FALLBACK-32002').sessionId, sid2)
+  assert.notEqual(rt2.runtime.conversations.get('FALLBACK-32002').session.sessionId, sid2)
   assert.equal(
     existsSync(join(rt2.home, 'agy', 'conversations', `${sid2}.db`)),
     false,
@@ -5875,8 +5893,8 @@ test('history or system prompt divergence while dormant skips session/resume and
   )
   const proc1 = runtime.process
   const proc1Exited = new Promise((resolve) => proc1.onExit(resolve))
-  const sidSys = runtime.conversations.get('DIV-SYS').sessionId
-  const sidHist = runtime.conversations.get('DIV-HIST').sessionId
+  const sidSys = runtime.conversations.get('DIV-SYS').session.sessionId
+  const sidHist = runtime.conversations.get('DIV-HIST').session.sessionId
 
   clock += 60_000
   runtime.sweep()
@@ -5943,7 +5961,7 @@ test('explicit resetConversations, dispose, and binary upgrade delete dormant se
   )
   const proc1 = rt1.runtime.process
   const proc1Exited = new Promise((resolve) => proc1.onExit(resolve))
-  const sid1 = rt1.runtime.conversations.get('TEARDOWN-RESET').sessionId
+  const sid1 = rt1.runtime.conversations.get('TEARDOWN-RESET').session.sessionId
   const db1 = join(rt1.home, 'agy', 'conversations', `${sid1}.db`)
   clock1 += 60_000
   rt1.runtime.sweep()
@@ -5971,7 +5989,7 @@ test('explicit resetConversations, dispose, and binary upgrade delete dormant se
   )
   const proc2 = rt2.runtime.process
   const proc2Exited = new Promise((resolve) => proc2.onExit(resolve))
-  const sid2 = rt2.runtime.conversations.get('TEARDOWN-DISPOSE').sessionId
+  const sid2 = rt2.runtime.conversations.get('TEARDOWN-DISPOSE').session.sessionId
   const db2 = join(rt2.home, 'agy', 'conversations', `${sid2}.db`)
   clock2 += 60_000
   rt2.runtime.sweep()
@@ -6004,7 +6022,7 @@ test('explicit resetConversations, dispose, and binary upgrade delete dormant se
   )
   const proc3 = rt3.runtime.process
   const proc3Exited = new Promise((resolve) => proc3.onExit(resolve))
-  const sid3 = rt3.runtime.conversations.get('TEARDOWN-UPGRADE').sessionId
+  const sid3 = rt3.runtime.conversations.get('TEARDOWN-UPGRADE').session.sessionId
   const db3 = join(rt3.home, 'agy', 'conversations', `${sid3}.db`)
   clock3 += 60_000
   rt3.runtime.sweep()
@@ -6045,7 +6063,7 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
     }),
   )
   const conv = rt.runtime.conversations.get('STALE-32002')
-  const originalSid = conv.sessionId
+  const originalSid = conv.session.sessionId
   // Evict the session on the fake server side while the runtime still holds its id.
   await rt.runtime.process.closeSession(originalSid)
   await assert.rejects(
@@ -6063,7 +6081,7 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
     ),
     (err) => err?.code === 'SERVER' && /not found/i.test(err.message),
   )
-  assert.equal(conv.dirty, true)
+  assert.equal(conv.needsRebuild, true)
 
   // Next turn must rebuild cleanly via session/new + replayPrompt.
   const turn3 = await collect(
@@ -6078,12 +6096,12 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
       ],
     }),
   )
-  assert.notEqual(conv.sessionId, originalSid)
-  assert.equal(conv.dirty, false)
+  assert.notEqual(conv.session.sessionId, originalSid)
+  assert.equal(conv.needsRebuild, false)
   assert.match(rt.prompts()[1].text, /<pi_history>/)
 
   // Same recovery path when session/prompt itself returns -32002 (same model, no set_config_option call).
-  const secondSid = conv.sessionId
+  const secondSid = conv.session.sessionId
   await rt.runtime.process.closeSession(secondSid)
   await assert.rejects(
     collect(
@@ -6102,7 +6120,7 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
     ),
     (err) => err?.code === 'SERVER' && /not found/i.test(err.message),
   )
-  assert.equal(conv.dirty, true)
+  assert.equal(conv.needsRebuild, true)
 
   await collect(
     rt.runtime.stream({
@@ -6118,8 +6136,8 @@ test('unknown-session -32002 on session/set_config_option or session/prompt mark
       ],
     }),
   )
-  assert.notEqual(conv.sessionId, secondSid)
-  assert.equal(conv.dirty, false)
+  assert.notEqual(conv.session.sessionId, secondSid)
+  assert.equal(conv.needsRebuild, false)
   assert.match(rt.prompts()[2].text, /<pi_history>/)
 })
 
@@ -6225,8 +6243,8 @@ test('prelude failure or hidden SQLite error surfaces immediately and marks the 
     (err) => err?.code === 'QUOTA',
   )
   const conv = rt.runtime.conversations.get('PRELUDE-ERR')
-  assert.equal(conv.dirty, true)
-  const firstSid = conv.sessionId
+  assert.equal(conv.needsRebuild, true)
+  const firstSid = conv.session.sessionId
 
   // Next turn rebuilds into a fresh session instead of reusing the failed prelude session.
   const okChunks = await collect(
@@ -6237,6 +6255,6 @@ test('prelude failure or hidden SQLite error surfaces immediately and marks the 
     }),
   )
   assert.equal(finishOf(okChunks).reason.kind, 'stop')
-  assert.notEqual(conv.sessionId, firstSid)
-  assert.equal(conv.dirty, false)
+  assert.notEqual(conv.session.sessionId, firstSid)
+  assert.equal(conv.needsRebuild, false)
 })

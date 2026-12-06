@@ -33,12 +33,9 @@ import {
   nearestEffort,
   offeredEffortsFrom,
 } from './catalog.ts'
-import { asEffort, defaults, type Config, type Effort } from './config.ts'
+import { asEffort, DEFAULT_CONFIG, type Config, type Effort } from './config.ts'
 import {
   AcpTurn,
-  AWAIT_TOOL,
-  AWAIT_TOOL_NAME,
-  CALL_TOOL,
   pumpStep,
   type ReportedToolCall,
   structuredToolMeta,
@@ -46,11 +43,8 @@ import {
   isEmptyInput,
 } from './conversation.ts'
 import {
-  AGENT_TOOL_PREFIX,
-  CALL_TOOL_NAME,
   bridgeSystemPrompt,
   inputPrompt,
-  MCP_SERVER_NAME,
   openingPrompts,
   renderSessionInstructions,
   renderTranscript,
@@ -59,6 +53,12 @@ import {
 } from './history.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import {
+  AGENT_TOOL_PREFIX,
+  AWAIT_TOOL,
+  AWAIT_TOOL_NAME,
+  CALL_TOOL,
+  CALL_TOOL_NAME,
+  MCP_SERVER_NAME,
   McpBridge,
   compactBridgeTool,
   consumeToolDelta,
@@ -83,6 +83,8 @@ import {
   type PreflightResult,
 } from './preflight.ts'
 import {
+  CONTEXT_WINDOW_RE,
+  isExplicitQuotaError,
   readSessionCursors,
   readSessionTurnData,
   removeSessionArtifacts,
@@ -94,7 +96,7 @@ import {
   type AccountInfo,
   type QuotaSnapshot,
 } from './quota.ts'
-import { digest, KeyedMutex, abortable } from './util.ts'
+import { abortable, digest, isRecord, KeyedMutex } from './util.ts'
 import { VERSION } from './version.ts'
 
 const CONTINUE_PROMPT =
@@ -150,35 +152,45 @@ export interface RuntimeStatus {
   }
 }
 
-interface Conversation {
-  readonly key: string
-  tenantKey: string | undefined
+interface LiveSession {
+  readonly sessionId: string
+  readonly process: AcpProcess
+  readonly tenantKey: string
   /** Per-tenant bearer credential presented by the agent on the MCP bridge. */
-  tenantSecret: string | undefined
-  sessionId: string | undefined
-  process: AcpProcess | undefined
+  readonly tenantSecret: string
   configOptions: AcpConfigOption[]
-  systemHash: string | undefined
-  advertisedTools: BridgeTool[]
-  advertisedToolDigests: Map<string, string>
-  knownTools: Map<string, string>
-  toolNames: Set<string>
+  readonly advertisedTools: readonly BridgeTool[]
+  readonly advertisedToolDigests: ReadonlyMap<string, string>
+  readonly knownTools: Map<string, string>
   /** Tool calls the agent reported via `session/update` — the only trusted permission source. */
-  reportedToolCalls: Map<string, ReportedToolCall>
-  /** True while this conversation is being acquired or its session is opening; never evicted as idle. */
-  opening: boolean
-  knownIds: string[] | undefined
-  issuedIds: Set<string>
-  turn: AcpTurn | undefined
-  dirty: boolean
-  lastUsed: number
-  idleMs: number
+  readonly reportedToolCalls: Map<string, ReportedToolCall>
   model: string | undefined
+  effort: Effort | undefined
   /** Lower `gen_metadata.idx` bound for `model`, or `null` when unobservable after a failed cursor read. */
   metaFloorIdx: number | null
   /** Last observed SQLite file/sidecar stamp used to skip unchanged reads during streaming. */
   lastDbStamp?: string
-  effort: Effort | undefined
+}
+
+interface TenantBinding {
+  readonly conv: Conversation
+  readonly secret: string
+  readonly advertisedTools: readonly BridgeTool[]
+}
+
+interface Conversation {
+  readonly key: string
+  session: LiveSession | undefined
+  systemHash: string | undefined
+  toolNames: Set<string>
+  /** True while this conversation is being acquired or its session is opening; never evicted as idle. */
+  inUse: boolean
+  knownIds: string[] | undefined
+  issuedIds: Set<string>
+  turn: AcpTurn | undefined
+  needsRebuild: boolean
+  lastUsedMs: number
+  idleMs: number
 }
 
 interface ResumableSession {
@@ -213,7 +225,7 @@ export class AntigravityRuntime {
   private readonly conversations = new Map<string, Conversation>()
   /** Dormant idle-swept sessions eligible for `session/resume` on next request. */
   private readonly resumableSessions = new Map<string, ResumableSession>()
-  private readonly tenants = new Map<string, Conversation>()
+  private readonly tenants = new Map<string, TenantBinding>()
   private readonly mutex = new KeyedMutex()
   /** Serializes capacity checks and session creation so concurrent requests cannot overshoot maxLiveSessions. */
   private readonly capacityMutex = new KeyedMutex()
@@ -307,17 +319,15 @@ export class AntigravityRuntime {
       // Restart an idle ACP process after an on-disk `agy` upgrade so discovery probes the new binary.
       const stale = this.process
       const staleSessions = [...this.conversations.values()]
-        .filter((conv) => conv.process === stale)
-        .map((conv) => ({ conv, sessionId: conv.sessionId }))
+        .filter((conv) => conv.session?.process === stale)
+        .map((conv) => ({ conv, sessionId: conv.session!.sessionId }))
       this.detachProcess(stale)
       void this.bridge.close()
       this.clearResumableSessions()
       for (const { conv, sessionId } of staleSessions) {
-        if (sessionId !== undefined) {
-          removeSessionArtifacts(this.home, sessionId)
-        }
+        removeSessionArtifacts(this.home, sessionId)
         this.clearSession(conv)
-        conv.dirty = true
+        conv.needsRebuild = true
       }
     }
     if (this.catalog.syncBinaryFingerprint(fp)) {
@@ -346,10 +356,10 @@ export class AntigravityRuntime {
       ifChangedSince: options.ifChangedSince,
     })
     if (data === undefined) return undefined
-    if (conv.sessionId === sessionId) conv.lastDbStamp = data.stamp
+    if (conv.session?.sessionId === sessionId) conv.session.lastDbStamp = data.stamp
     if (data.unchanged) return undefined
     if (options.turn !== undefined && data.estimatedTokensUsed !== undefined) {
-      options.turn.estimatedContextUsed = data.estimatedTokensUsed
+      options.turn.estimatedContextTokens = data.estimatedTokensUsed
     }
     if (
       model &&
@@ -375,7 +385,7 @@ export class AntigravityRuntime {
         ? null
         : Math.max(modelFloor, cursors.nextMetaIdx)
     turn.lastStepIdx = cursors === null ? null : cursors.lastStepIdx
-    turn.estimatedContextUsed = undefined
+    turn.estimatedContextTokens = undefined
     let harvested = false
     try {
       const result = await proc.prompt(sessionId, blocks)
@@ -394,7 +404,7 @@ export class AntigravityRuntime {
         },
       )
       if (hiddenError !== undefined) {
-        if (hiddenError.dirtySession) conv.dirty = true
+        if (hiddenError.dirtySession) conv.needsRebuild = true
         throw new LlmError(hiddenError.message, hiddenError.code)
       }
       return result
@@ -404,7 +414,7 @@ export class AntigravityRuntime {
         error.rpc.code === -32002 &&
         this.owns(proc, conv, sessionId)
       ) {
-        conv.dirty = true
+        conv.needsRebuild = true
       }
       if (!harvested) {
         this.harvestSessionTurnData(conv, sessionId, model, modelFloor, {
@@ -466,7 +476,7 @@ export class AntigravityRuntime {
       }),
       efforts: [...this.catalog.effortList()],
       liveSessions: [...this.conversations.values()].filter(
-        (c) => c.sessionId !== undefined,
+        (c) => c.session !== undefined,
       ).length,
       activeTurns: [...this.conversations.values()].filter(
         (c) => c.turn !== undefined && !c.turn.finished,
@@ -501,7 +511,7 @@ export class AntigravityRuntime {
   async readQuota(force = false): Promise<QuotaSnapshot> {
     this.assertActive()
     const quota = this.quota.read(force)
-    if (!this.catalog.tier() && !this.catalog.observed) {
+    if (!this.catalog.tier() && !this.catalog.isObserved()) {
       this.tierDiscovery ??= (async () => {
         const state = this.state
         const error = this.lastError
@@ -678,7 +688,7 @@ export class AntigravityRuntime {
     return this.lifecycle === 'active' && this.process === proc && proc.alive &&
       (conv === undefined || (
         this.conversations.get(conv.key) === conv &&
-        (sessionId === undefined || (conv.process === proc && conv.sessionId === sessionId))
+        (sessionId === undefined || (conv.session?.process === proc && conv.session.sessionId === sessionId))
       ))
   }
 
@@ -716,14 +726,13 @@ export class AntigravityRuntime {
         this.assertActive()
         conv = await this.acquireConversation(key)
         this.assertOwner(proc, conv)
-        conv.lastUsed = this.monotonicNow()
+        conv.lastUsedMs = this.monotonicNow()
         conv.idleMs = 0
         const split = splitSystem(options)
         const tools = toBridgeTools(options.tools)
         conv.toolNames = new Set(tools.map((t) => t.name))
         const requestedEffort =
           asEffort(options.reasoningEffort) ?? this.host.config.defaultEffort
-        let effort = this.effectiveEffort(options.model, requestedEffort)
 
         if (options.signal?.aborted) {
           this.dropTurn(conv, 'The harness cancelled this request.')
@@ -736,17 +745,22 @@ export class AntigravityRuntime {
           }
           return
         }
-        if (conv.turn !== undefined && conv.turn.pendingCalls.size > 0) {
+        if (conv.turn !== undefined && conv.turn.pendingCallCount > 0) {
           // Resuming a parked turn is only valid while the request still starts
           // with the exact history and model/effort selection this ACP session
           // already owns. A compaction checkpoint, pruned/rewritten prefix, or
           // model/effort change means the live session is stale, so abandon the
           // turn and let plan() rebuild from Pi's authoritative history.
-          const resumedEffort = clampEffortToOptions(conv.configOptions, effort)
+          const live = conv.session
+          const resumedEffort = clampEffortToOptions(
+            live?.configOptions ?? [],
+            this.effectiveEffort(options.model, requestedEffort),
+          )
           if (
+            live === undefined ||
             !this.historyPrefixIntact(conv, split.system, split.messages) ||
-            conv.model !== options.model ||
-            conv.effort !== resumedEffort
+            live.model !== options.model ||
+            live.effort !== resumedEffort
           ) {
             this.dropTurn(
               conv,
@@ -778,7 +792,7 @@ export class AntigravityRuntime {
         let plan = this.plan(conv, split.system, split.messages)
         let supplementalTools: readonly BridgeTool[] = []
         let resumed = false
-        if (conv.sessionId === undefined) {
+        if (conv.session === undefined) {
           const resumable = this.resumableSessions.get(conv.key)
           if (resumable !== undefined) {
             this.resumableSessions.delete(conv.key)
@@ -801,7 +815,6 @@ export class AntigravityRuntime {
                 supplementalTools = resumedTools
                 plan = { rebuild: false, history: [], input: resumeInput }
                 resumed = true
-                effort = this.effectiveEffort(options.model, requestedEffort)
               }
             }
           }
@@ -809,15 +822,22 @@ export class AntigravityRuntime {
         if (!resumed) {
           if (plan.rebuild) await this.resetSession(conv)
           this.assertOwner(proc, conv)
-          if (conv.sessionId === undefined) {
+          if (conv.session === undefined) {
             conv.systemHash = digest(split.system)
             supplementalTools = await this.openSession(conv, tools, proc)
-            effort = this.effectiveEffort(options.model, requestedEffort)
           }
         }
-        this.assertOwner(proc, conv, conv.sessionId)
-        effort = await this.select(conv, proc, options.model, effort)
-        this.assertOwner(proc, conv, conv.sessionId)
+        const session = conv.session
+        if (session === undefined)
+          throw new LlmError('Conversation ownership changed', 'TRANSPORT')
+        this.assertOwner(proc, conv, session.sessionId)
+        const effort = await this.select(
+          conv,
+          proc,
+          options.model,
+          this.effectiveEffort(options.model, requestedEffort),
+        )
+        this.assertOwner(proc, conv, session.sessionId)
         let blocks: AcpPromptBlock[]
         let preludes: AcpPromptBlock[][] = []
         if (plan.rebuild) {
@@ -837,7 +857,7 @@ export class AntigravityRuntime {
             if (toolInstructions.length > 0)
               blocks.unshift({ type: 'text', text: toolInstructions })
           }
-          const toolDelta = consumeToolDelta(conv, tools)
+          const toolDelta = consumeToolDelta(session, tools)
           if (toolDelta.length > 0)
             blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
         }
@@ -849,9 +869,9 @@ export class AntigravityRuntime {
         if (
           preludes.length > 0 &&
           options.signal?.aborted &&
-          this.owns(proc, conv, conv.sessionId)
+          this.owns(proc, conv, session.sessionId)
         )
-          conv.dirty = true
+          conv.needsRebuild = true
         if (options.signal?.aborted) {
           this.dropTurn(conv, 'The harness cancelled this request.')
           yield {
@@ -866,14 +886,14 @@ export class AntigravityRuntime {
         conv.knownIds = messageIds(split.messages)
         // A new turn starts with an empty reported-identity space: ids from past
         // turns must never back a fresh permission request.
-        conv.reportedToolCalls.clear()
+        session.reportedToolCalls.clear()
         const turn = conv.turn = new AcpTurn(randomBytes(6).toString('hex'))
         this.startPrompt(conv, turn, proc, blocks)
         yield* this.pump(conv, turn, proc, options, effort)
       } finally {
         try {
           if (conv !== undefined) {
-            conv.opening = false
+            conv.inUse = false
             await this.afterStep(conv)
           }
         } finally {
@@ -897,8 +917,8 @@ export class AntigravityRuntime {
     this.assertActive()
     const existing = this.conversations.get(key)
     if (existing !== undefined) {
-      existing.opening = true
-      existing.lastUsed = this.monotonicNow()
+      existing.inUse = true
+      existing.lastUsedMs = this.monotonicNow()
       existing.idleMs = 0
       return existing
     }
@@ -910,16 +930,16 @@ export class AntigravityRuntime {
       this.assertActive()
       const again = this.conversations.get(key)
       if (again !== undefined) {
-        again.opening = true
-        again.lastUsed = this.monotonicNow()
+        again.inUse = true
+        again.lastUsedMs = this.monotonicNow()
         again.idleMs = 0
         return again
       }
       const max = Math.max(1, this.host.config.maxLiveSessions)
       if (this.conversations.size >= max) {
         const idle = [...this.conversations.values()]
-          .filter((c) => c.turn === undefined && !c.opening)
-          .sort((a, b) => a.lastUsed - b.lastUsed)
+          .filter((c) => c.turn === undefined && !c.inUse)
+          .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
         while (this.conversations.size >= max && idle.length > 0) {
           const victim = idle.shift() as Conversation
           this.conversations.delete(victim.key)
@@ -934,7 +954,7 @@ export class AntigravityRuntime {
         )
       }
       const conv = this.createConversation(key)
-      conv.opening = true
+      conv.inUse = true
       return conv
     } finally {
       unlock()
@@ -944,27 +964,16 @@ export class AntigravityRuntime {
   private createConversation(key: string): Conversation {
     const conv: Conversation = {
       key,
-      tenantKey: undefined,
-      tenantSecret: undefined,
-      sessionId: undefined,
-      process: undefined,
-      configOptions: [],
+      session: undefined,
       systemHash: undefined,
-      advertisedTools: [],
-      advertisedToolDigests: new Map(),
-      knownTools: new Map(),
       toolNames: new Set(),
-      reportedToolCalls: new Map(),
-      opening: false,
+      inUse: false,
       knownIds: undefined,
       issuedIds: new Set(),
       turn: undefined,
-      dirty: false,
-      lastUsed: this.monotonicNow(),
+      needsRebuild: false,
+      lastUsedMs: this.monotonicNow(),
       idleMs: 0,
-      model: undefined,
-      metaFloorIdx: 0,
-      effort: undefined,
     }
     this.conversations.set(key, conv)
     return conv
@@ -1084,17 +1093,17 @@ export class AntigravityRuntime {
     if (current && this.lifecycle === 'active') {
       this.state = 'error'
       this.lastError = error.message
-      this.host.log.warn(`antigravity-acp: ${error.message}`)
+      this.host.log.warn(error.message)
     }
     for (const conv of this.conversations.values()) {
-      if (conv.process !== proc) continue
+      if (conv.session?.process !== proc) continue
       conv.turn?.fail(new LlmError(
         `Antigravity ACP process exited: ${error.message}`,
         'TRANSPORT',
       ))
       conv.turn = undefined
       this.clearSession(conv)
-      conv.dirty = true
+      conv.needsRebuild = true
     }
   }
 
@@ -1117,7 +1126,7 @@ export class AntigravityRuntime {
     } catch (error) {
       if (error instanceof JsonRpcRemoteError && this.owns(proc, conv)) {
         this.host.log.warn(
-          `antigravity-acp: session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
+          `session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
         )
         this.clearSession(conv)
         removeSessionArtifacts(this.home, resumable.sessionId)
@@ -1138,17 +1147,15 @@ export class AntigravityRuntime {
       syncOAuthToken(this.home)
     } catch (error) {
       this.host.log.warn(
-        `antigravity-acp: OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
+        `OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
-    conv.reportedToolCalls.clear()
+    this.clearSession(conv)
     const compacted = tools.map(compactBridgeTool)
     const supplementalTools = tools.filter(
       (raw, index) => compacted[index] !== raw,
     )
-    conv.advertisedTools = compacted
-    conv.advertisedToolDigests = new Map(tools.map((t) => [t.name, digest(t)]))
-    conv.knownTools = new Map(conv.advertisedToolDigests)
+    const advertisedToolDigests = new Map(tools.map((t) => [t.name, digest(t)]))
     const tenantKey = randomBytes(16).toString('hex')
     const tenantSecret = randomBytes(24).toString('hex')
     const mcpServers = [
@@ -1159,9 +1166,11 @@ export class AntigravityRuntime {
         headers: [{ name: 'Authorization', value: `Bearer ${tenantSecret}` }],
       },
     ]
-    conv.tenantKey = tenantKey
-    conv.tenantSecret = tenantSecret
-    this.tenants.set(tenantKey, conv)
+    this.tenants.set(tenantKey, {
+      conv,
+      secret: tenantSecret,
+      advertisedTools: compacted,
+    })
     const params: Record<string, unknown> = {
       ...(resumable !== undefined ? { sessionId: resumable.sessionId } : {}),
       cwd: this.preflight?.workspace ?? this.home,
@@ -1176,25 +1185,31 @@ export class AntigravityRuntime {
     }
     const listener = {
       onUpdate: (update: AcpSessionUpdate) => {
-        if (!this.owns(proc, conv) || conv.tenantKey !== tenantKey) return
+        const session = conv.session
+        if (
+          !this.owns(proc, conv) ||
+          session === undefined ||
+          session.tenantKey !== tenantKey
+        )
+          return
         if (
           update.sessionUpdate === 'config_option_update' &&
           Array.isArray(update.configOptions)
         ) {
-          conv.configOptions = update.configOptions
+          session.configOptions = update.configOptions
           if (this.catalog.observe(update.configOptions))
             this.host.onModelsChanged()
         }
-        if (recordReportedToolCall(conv, update) === 'conflict') {
+        if (recordReportedToolCall(session, update) === 'conflict') {
           this.host.log.warn(
-            `antigravity-acp: agent reported conflicting identity for tool call ${String(update.toolCallId)}`,
+            `agent reported conflicting identity for tool call ${String(update.toolCallId)}`,
           )
         }
         conv.turn?.onUpdate(update)
         if (update.sessionUpdate === 'usage_update') {
           const hasCachedContextWindow =
-            conv.model !== undefined &&
-            this.catalog.contextWindowFor(conv.model) !== undefined
+            session.model !== undefined &&
+            this.catalog.contextWindowFor(session.model) !== undefined
           const hasPositiveUsed =
             typeof update.used === 'number' &&
             Number.isFinite(update.used) &&
@@ -1202,19 +1217,19 @@ export class AntigravityRuntime {
           if (!(hasCachedContextWindow && hasPositiveUsed)) {
             this.harvestSessionTurnData(
               conv,
-              conv.sessionId,
-              conv.model,
-              conv.metaFloorIdx,
+              session.sessionId,
+              session.model,
+              session.metaFloorIdx,
               {
                 turn: conv.turn,
-                ifChangedSince: conv.lastDbStamp,
+                ifChangedSince: session.lastDbStamp,
               },
             )
           }
         }
       },
       onPermission: (request: AcpPermissionRequest) =>
-        this.owns(proc, conv) && conv.tenantKey === tenantKey
+        this.owns(proc, conv) && conv.session?.tenantKey === tenantKey
           ? this.answerPermission(conv, request)
           : ({ outcome: 'cancelled' } as const),
     }
@@ -1225,18 +1240,28 @@ export class AntigravityRuntime {
           : await proc.newSession(params, listener, 120_000)
       // A buffered session reply can resolve after its process has exited.
       if (!this.owns(proc, conv)) {
+        this.tenants.delete(tenantKey)
+        this.bridge.forgetTenant(tenantKey)
         await this.closeAndCleanSession(proc, result.sessionId)
         this.assertActive()
         throw new LlmError('Conversation ownership changed', 'TRANSPORT')
       }
-      conv.sessionId = result.sessionId
-      conv.process = proc
-      conv.configOptions = result.configOptions ?? []
-      conv.model = undefined
-      conv.metaFloorIdx = 0
-      conv.lastDbStamp = undefined
-      conv.effort = undefined
-      conv.dirty = false
+      conv.session = {
+        sessionId: result.sessionId,
+        process: proc,
+        tenantKey,
+        tenantSecret,
+        configOptions: result.configOptions ?? [],
+        advertisedTools: compacted,
+        advertisedToolDigests,
+        knownTools: new Map(advertisedToolDigests),
+        reportedToolCalls: new Map(),
+        model: undefined,
+        effort: undefined,
+        metaFloorIdx: 0,
+        lastDbStamp: undefined,
+      }
+      conv.needsRebuild = false
       if (resumable !== undefined) {
         conv.systemHash = resumable.systemHash
         conv.knownIds = [...resumable.knownIds]
@@ -1254,6 +1279,8 @@ export class AntigravityRuntime {
         this.host.onModelsChanged()
       return supplementalTools
     } catch (error) {
+      this.tenants.delete(tenantKey)
+      this.bridge.forgetTenant(tenantKey)
       this.clearSession(conv)
       if (resumable !== undefined) throw error
       throw mapError(error)
@@ -1266,7 +1293,7 @@ export class AntigravityRuntime {
     bearerToken: string | undefined,
   ): boolean {
     if (tenantKey === undefined || bearerToken === undefined) return false
-    const secret = this.tenants.get(tenantKey)?.tenantSecret
+    const secret = this.tenants.get(tenantKey)?.secret
     if (secret === undefined) return false
     const left = Buffer.from(bearerToken, 'utf8')
     const right = Buffer.from(secret, 'utf8')
@@ -1275,13 +1302,6 @@ export class AntigravityRuntime {
       return false
     }
     return timingSafeEqual(left, right)
-  }
-
-  /** Drop one conversation's tenant registration together with its bridge handshake evidence. */
-  private releaseTenant(conv: Conversation): void {
-    if (conv.tenantKey === undefined) return
-    this.tenants.delete(conv.tenantKey)
-    this.bridge.forgetTenant(conv.tenantKey)
   }
 
   /**
@@ -1298,8 +1318,7 @@ export class AntigravityRuntime {
       if (!Array.isArray(request.options)) return undefined
       const option = request.options.find(
         (o) =>
-          o !== null &&
-          typeof o === 'object' &&
+          isRecord(o) &&
           o.kind === kind &&
           typeof o.optionId === 'string',
       )
@@ -1309,20 +1328,19 @@ export class AntigravityRuntime {
     }
     const reject = (reason: string): AcpPermissionOutcome => {
       this.host.log.warn(
-        `antigravity-acp: refused permission request (${reason}): ${request.toolCall?.title || request.toolCall?.name || 'unknown'}`,
+        `refused permission request (${reason}): ${request.toolCall?.title || request.toolCall?.name || 'unknown'}`,
       )
       return pick('reject_once') ?? { outcome: 'cancelled' }
     }
-    if (conv.sessionId === undefined || request.sessionId !== conv.sessionId)
+    const session = conv.session
+    if (session === undefined || request.sessionId !== session.sessionId)
       return reject('session mismatch')
-    if (conv.tenantKey === undefined)
-      return reject('no MCP bridge is mounted for this session')
     if (conv.turn === undefined || conv.turn.finished)
       return reject('no live turn')
     const toolCallId = request.toolCall?.toolCallId
     if (typeof toolCallId !== 'string' || toolCallId.length === 0)
       return reject('missing toolCallId')
-    const reported = conv.reportedToolCalls.get(toolCallId)
+    const reported = session.reportedToolCalls.get(toolCallId)
     const claimed = structuredToolMeta(request.toolCall)
     if (claimed.conflict === true) {
       return reject('conflicting tool metadata in permission request')
@@ -1341,7 +1359,7 @@ export class AntigravityRuntime {
         request.toolCall?.kind === 'other' &&
         isEmptyInput(request.toolCall.rawInput)
       ) {
-        if (!this.bridge.hasHandshake(conv.tenantKey)) {
+        if (!this.bridge.hasHandshake(session.tenantKey)) {
           return reject('identity-less probe without a completed MCP handshake')
         }
         return pick('allow_once') ?? { outcome: 'cancelled' }
@@ -1367,7 +1385,7 @@ export class AntigravityRuntime {
       return reject(`unknown MCP server ${reported.serverName ?? '(none)'}`)
     const isAllowedTool =
       reported.toolName !== undefined &&
-      (conv.advertisedToolDigests.has(reported.toolName) ||
+      (session.advertisedToolDigests.has(reported.toolName) ||
         reported.toolName === AWAIT_TOOL_NAME ||
         reported.toolName === CALL_TOOL_NAME)
     if (!isAllowedTool) {
@@ -1384,9 +1402,12 @@ export class AntigravityRuntime {
     model: string,
     effort: Effort,
   ): Promise<Effort> {
-    const sessionId = conv.sessionId as string
+    const session = conv.session
+    if (session === undefined)
+      throw new LlmError('Conversation ownership changed', 'TRANSPORT')
+    const { sessionId } = session
     this.assertOwner(proc, conv, sessionId)
-    const modelOption = findConfigOption(conv.configOptions, 'model')
+    const modelOption = findConfigOption(session.configOptions, 'model')
     const modelValues =
       modelOption?.options !== undefined
         ? flattenConfigOptions(modelOption.options)
@@ -1400,32 +1421,32 @@ export class AntigravityRuntime {
         'UNKNOWN_MODEL',
       )
     }
-    const previousModel = conv.model
-    const previousFloor = conv.metaFloorIdx
+    const previousModel = session.model
+    const previousFloor = session.metaFloorIdx
     if (previousModel !== undefined && previousModel !== model) {
       this.harvestSessionTurnData(conv, sessionId, previousModel, previousFloor)
-      conv.metaFloorIdx = null
-      conv.lastDbStamp = undefined
+      session.metaFloorIdx = null
+      session.lastDbStamp = undefined
     }
-    if (conv.model !== model && modelOption?.currentValue !== model) {
+    if (session.model !== model && modelOption?.currentValue !== model) {
       await this.applyConfigOption(
         conv,
         proc,
-        sessionId,
+        session,
         modelOption?.id ?? 'model',
         model,
       )
     }
     if (previousModel !== undefined && previousModel !== model) {
       const cursors = readSessionCursors(this.home, sessionId)
-      conv.metaFloorIdx =
+      session.metaFloorIdx =
         previousFloor === null || cursors === null
           ? null
           : Math.max(previousFloor, cursors.nextMetaIdx)
-      conv.lastDbStamp = undefined
+      session.lastDbStamp = undefined
     }
-    conv.model = model
-    const levelOption = findConfigOption(conv.configOptions, 'thought_level')
+    session.model = model
+    const levelOption = findConfigOption(session.configOptions, 'thought_level')
     const offeredEfforts = offeredEffortsFrom(levelOption)
     const targetEffort =
       offeredEfforts !== undefined && offeredEfforts.length > 0
@@ -1439,28 +1460,29 @@ export class AntigravityRuntime {
       this.catalog.supportsEffortSelection(model) &&
       levelOption !== undefined &&
       (offeredEfforts === undefined || offeredEfforts.length > 0) &&
-      conv.effort !== targetEffort &&
+      session.effort !== targetEffort &&
       levelOption.currentValue !== targetEffort
     ) {
       await this.applyConfigOption(
         conv,
         proc,
-        sessionId,
+        session,
         levelOption.id,
         targetEffort,
       )
     }
-    conv.effort = targetEffort
+    session.effort = targetEffort
     return targetEffort
   }
 
   private async applyConfigOption(
     conv: Conversation,
     proc: AcpProcess,
-    sessionId: string,
+    session: LiveSession,
     optionId: string,
     value: string,
   ): Promise<void> {
+    const { sessionId } = session
     const configOptions = await proc
       .setConfigOption(sessionId, optionId, value)
       .catch((error: unknown) => {
@@ -1469,12 +1491,12 @@ export class AntigravityRuntime {
           error.rpc.code === -32002 &&
           this.owns(proc, conv, sessionId)
         ) {
-          conv.dirty = true
+          conv.needsRebuild = true
         }
         throw mapError(error)
       })
     this.assertOwner(proc, conv, sessionId)
-    conv.configOptions = configOptions
+    session.configOptions = configOptions
     if (this.catalog.observe(configOptions)) {
       this.host.onModelsChanged()
     }
@@ -1485,7 +1507,7 @@ export class AntigravityRuntime {
     system: string,
     messages: readonly RequestMessage[],
   ): PromptPlan {
-    if (conv.sessionId !== undefined && !conv.dirty) {
+    if (conv.session !== undefined && !conv.needsRebuild) {
       const input = this.deltaInput(conv, system, messages)
       if (input !== undefined) {
         return { rebuild: false, history: [], input }
@@ -1616,21 +1638,27 @@ export class AntigravityRuntime {
   }
 
   private async evictIdleSession(conv: Conversation): Promise<void> {
-    this.harvestSessionTurnData(conv, conv.sessionId, conv.model, conv.metaFloorIdx, {
-      ifChangedSince: conv.lastDbStamp,
-    })
+    const session = conv.session
+    if (session !== undefined) {
+      this.harvestSessionTurnData(
+        conv,
+        session.sessionId,
+        session.model,
+        session.metaFloorIdx,
+        { ifChangedSince: session.lastDbStamp },
+      )
+    }
     const canPark =
-      conv.sessionId !== undefined &&
+      session !== undefined &&
       conv.systemHash !== undefined &&
-      !conv.dirty &&
+      !conv.needsRebuild &&
       conv.knownIds !== undefined &&
       !conv.key.startsWith('anon-')
     if (!canPark) {
       await this.resetSession(conv)
       return
     }
-    const sessionId = conv.sessionId as string
-    const proc = conv.process
+    const { sessionId, process: proc } = session
     this.parkResumableSession(conv.key, {
       sessionId,
       systemHash: conv.systemHash as string,
@@ -1639,39 +1667,36 @@ export class AntigravityRuntime {
     })
     this.clearSession(conv)
     conv.knownIds = undefined
-    conv.dirty = false
-    if (proc !== undefined) {
-      await proc.closeSession(sessionId)
-    }
+    conv.needsRebuild = false
+    await proc.closeSession(sessionId)
   }
 
   private async resetSession(conv: Conversation): Promise<void> {
     this.dropResumableSession(conv.key)
-    this.harvestSessionTurnData(conv, conv.sessionId, conv.model, conv.metaFloorIdx, {
-      ifChangedSince: conv.lastDbStamp,
-    })
+    const session = conv.session
     let closing: Promise<void> | undefined
-    if (conv.sessionId !== undefined && conv.process !== undefined) {
-      closing = this.closeAndCleanSession(conv.process, conv.sessionId)
+    if (session !== undefined) {
+      this.harvestSessionTurnData(
+        conv,
+        session.sessionId,
+        session.model,
+        session.metaFloorIdx,
+        { ifChangedSince: session.lastDbStamp },
+      )
+      closing = this.closeAndCleanSession(session.process, session.sessionId)
     }
     this.clearSession(conv)
     conv.knownIds = undefined
-    conv.dirty = false
+    conv.needsRebuild = false
     await closing
   }
 
   private clearSession(conv: Conversation): void {
-    this.releaseTenant(conv)
-    conv.sessionId = undefined
-    conv.tenantKey = undefined
-    conv.tenantSecret = undefined
-    conv.process = undefined
-    conv.metaFloorIdx = null
-    conv.lastDbStamp = undefined
-    conv.advertisedTools = []
-    conv.advertisedToolDigests.clear()
-    conv.knownTools.clear()
-    conv.reportedToolCalls.clear()
+    const session = conv.session
+    conv.session = undefined
+    if (session === undefined) return
+    this.tenants.delete(session.tenantKey)
+    this.bridge.forgetTenant(session.tenantKey)
   }
 
   /**
@@ -1685,10 +1710,13 @@ export class AntigravityRuntime {
     blocks: AcpPromptBlock[],
     signal: AbortSignal | undefined,
   ): Promise<void> {
-    this.assertOwner(proc, conv, conv.sessionId)
-    const sessionId = conv.sessionId as string
+    const session = conv.session
+    if (session === undefined)
+      throw new LlmError('Conversation ownership changed', 'TRANSPORT')
+    const { sessionId } = session
+    this.assertOwner(proc, conv, sessionId)
     if (signal?.aborted) {
-      conv.dirty = true
+      conv.needsRebuild = true
       return
     }
     const cancel = () => proc.cancel(sessionId)
@@ -1699,18 +1727,18 @@ export class AntigravityRuntime {
         new AcpTurn(`prelude-${randomBytes(4).toString('hex')}`),
         proc,
         sessionId,
-        conv.model,
-        conv.metaFloorIdx,
+        session.model,
+        session.metaFloorIdx,
         blocks,
       )
       if (
         (result.stopReason === 'cancelled' || signal?.aborted) &&
         this.owns(proc, conv, sessionId)
       ) {
-        conv.dirty = true
+        conv.needsRebuild = true
       }
     } catch (error) {
-      if (this.owns(proc, conv, sessionId)) conv.dirty = true
+      if (this.owns(proc, conv, sessionId)) conv.needsRebuild = true
       throw mapError(error)
     } finally {
       signal?.removeEventListener('abort', cancel)
@@ -1727,18 +1755,18 @@ export class AntigravityRuntime {
     // AcpProcess.prompt's link() can throw before returning a promise (buffered reply + exit).
     // Queue that failure too, so every allocated turn reaches the pump's cleanup owner.
     try {
-      this.assertOwner(proc, conv, conv.sessionId)
-      const sessionId = conv.sessionId as string
-      const model = conv.model
-      const modelFloor = conv.metaFloorIdx
+      const session = conv.session
+      if (session === undefined)
+        throw new LlmError('Conversation ownership changed', 'TRANSPORT')
+      this.assertOwner(proc, conv, session.sessionId)
       turn.bindPrompt(
         this.runPromptSegment(
           conv,
           turn,
           proc,
-          sessionId,
-          model,
-          modelFloor,
+          session.sessionId,
+          session.model,
+          session.metaFloorIdx,
           blocks,
         ),
         { mapError },
@@ -1755,8 +1783,8 @@ export class AntigravityRuntime {
     options: GenerateOptions,
     effort: Effort,
   ): AsyncGenerator<StreamChunk> {
-    const sessionId = conv.sessionId as string
-    const metaFloorIdx = conv.metaFloorIdx
+    const sessionId = conv.session?.sessionId
+    const metaFloorIdx = conv.session?.metaFloorIdx ?? null
     let finishKind: string | undefined
     let drained = false
     const cancel = () => {
@@ -1797,8 +1825,12 @@ export class AntigravityRuntime {
         {
           parkSettleMs: this.host.config.parkSettleMs,
           maxContinuations: this.host.config.longDecodeContinuations,
-          continuePrompt: () =>
-            this.runPromptSegment(
+          continuePrompt: () => {
+            if (sessionId === undefined)
+              return Promise.reject(
+                new LlmError('Conversation ownership changed', 'TRANSPORT'),
+              )
+            return this.runPromptSegment(
               conv,
               turn,
               proc,
@@ -1806,9 +1838,11 @@ export class AntigravityRuntime {
               options.model,
               metaFloorIdx,
               [{ type: 'text', text: CONTINUE_PROMPT }],
-            ),
+            )
+          },
           cancel: () => {
-            if (conv.turn === turn) proc.cancel(sessionId)
+            if (conv.turn === turn && sessionId !== undefined)
+              proc.cancel(sessionId)
           },
         },
         signal,
@@ -1825,7 +1859,7 @@ export class AntigravityRuntime {
               this.catalog.contextWindowFor(options.model) === undefined)
           ) {
             this.harvestSessionTurnData(conv, sessionId, options.model, metaFloorIdx, {
-              ifChangedSince: conv.lastDbStamp,
+              ifChangedSince: conv.session?.lastDbStamp,
             })
           }
         }
@@ -1836,7 +1870,7 @@ export class AntigravityRuntime {
       if (interrupted !== undefined && finishKind !== 'aborted') {
         finishKind = 'aborted'
         this.harvestSessionTurnData(conv, sessionId, options.model, metaFloorIdx, {
-          ifChangedSince: conv.lastDbStamp,
+          ifChangedSince: conv.session?.lastDbStamp,
         })
         yield interrupted
       }
@@ -1844,7 +1878,7 @@ export class AntigravityRuntime {
     } catch (error) {
       finishKind = 'error'
       this.harvestSessionTurnData(conv, sessionId, options.model, metaFloorIdx, {
-        ifChangedSince: conv.lastDbStamp,
+        ifChangedSince: conv.session?.lastDbStamp,
       })
       throw mapError(error)
     } finally {
@@ -1859,7 +1893,7 @@ export class AntigravityRuntime {
             this.dropTurn(conv, 'The harness ended this request.')
           else {
             turn.abandon('The turn completed.')
-            conv.reportedToolCalls.clear()
+            conv.session?.reportedToolCalls.clear()
             conv.turn = undefined
           }
         }
@@ -1886,25 +1920,28 @@ export class AntigravityRuntime {
     proc: AcpProcess,
     tools: readonly BridgeTool[],
   ): AcpTurn | undefined {
-    this.assertOwner(proc, conv, conv.sessionId)
+    const session = conv.session
+    if (session === undefined)
+      throw new LlmError('Conversation ownership changed', 'TRANSPORT')
+    this.assertOwner(proc, conv, session.sessionId)
     const turn = conv.turn as AcpTurn
     const results = new Map<string, Extract<RequestMessage, { role: 'tool' }>>()
     let last = -1
     messages.forEach((message, index) => {
       if (
         message.role === 'tool' &&
-        turn.pendingCalls.has(message.toolCallId)
+        turn.isPendingCall(message.toolCallId)
       ) {
         results.set(message.toolCallId, message)
         last = Math.max(last, index)
       }
     })
-    if (results.size !== turn.pendingCalls.size) return undefined
+    if (results.size !== turn.pendingCallCount) return undefined
     const extras = messages.slice(last + 1)
     if (extras.some((m) => m.role === 'assistant' || m.role === 'tool'))
       return undefined
     const extraText = extras.length > 0 ? renderTranscript(extras) : ''
-    const toolDelta = consumeToolDelta(conv, tools)
+    const toolDelta = consumeToolDelta(session, tools)
     const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n')
     const bridgeResults = new Map<string, BridgeToolResult>()
     for (const [id, message] of results) {
@@ -1921,7 +1958,7 @@ export class AntigravityRuntime {
       )
       // The old turn is over: its reported identities do not carry into the continuation.
       turn.abandon('The agent ended the tool-waiting prompt.')
-      conv.reportedToolCalls.clear()
+      session.reportedToolCalls.clear()
       const next = conv.turn = new AcpTurn(randomBytes(6).toString('hex'))
       this.startPrompt(conv, next, proc, [
         {
@@ -1955,30 +1992,30 @@ export class AntigravityRuntime {
     return { content: items, ...(isError ? { isError: true } : {}) }
   }
 
-  /** Release residual work for the Pi run that owns this session. */
-  settleSession(sessionId: string): void {
-    const conv = this.conversations.get(sessionId)
+  /** Release residual work for the Pi run that owns this conversation. */
+  settleSession(conversationKey: string): void {
+    const conv = this.conversations.get(conversationKey)
     if (conv !== undefined) this.dropTurn(conv, 'The owning Pi run settled.')
   }
 
   private dropTurn(conv: Conversation, reason: string): void {
     const turn = conv.turn
     if (turn === undefined) return
-    if (!turn.finished && conv.sessionId !== undefined)
-      conv.process?.cancel(conv.sessionId)
+    if (!turn.finished && conv.session !== undefined)
+      conv.session.process.cancel(conv.session.sessionId)
     conv.turn = undefined
     turn.abandon(reason)
-    conv.dirty = true
-    conv.reportedToolCalls.clear()
+    conv.needsRebuild = true
+    conv.session?.reportedToolCalls.clear()
   }
 
   /** A conversation is idle only when no turn is running and no session is opening. */
   private isIdle(conv: Conversation): boolean {
-    return conv.turn === undefined && !conv.opening
+    return conv.turn === undefined && !conv.inUse
   }
 
   private async afterStep(conv: Conversation): Promise<void> {
-    conv.lastUsed = this.monotonicNow()
+    conv.lastUsedMs = this.monotonicNow()
     conv.idleMs = 0
     this.processIdleMs = 0
     const idle = this.isIdle(conv)
@@ -1990,7 +2027,7 @@ export class AntigravityRuntime {
     // A failed opening leaves an unusable empty shell: release its capacity slot.
     if (
       idle &&
-      conv.sessionId === undefined &&
+      conv.session === undefined &&
       this.conversations.get(conv.key) === conv
     ) {
       this.conversations.delete(conv.key)
@@ -1998,27 +2035,27 @@ export class AntigravityRuntime {
   }
 
   private listTools(tenantKey: string | undefined): BridgeTool[] {
-    const conv =
+    const binding =
       tenantKey === undefined ? undefined : this.tenants.get(tenantKey)
-    if (conv === undefined) return []
-    return [...conv.advertisedTools, AWAIT_TOOL, CALL_TOOL]
+    if (binding === undefined) return []
+    return [...binding.advertisedTools, AWAIT_TOOL, CALL_TOOL]
   }
 
   private async callTool(
     request: BridgeCallRequest,
   ): Promise<BridgeToolResult> {
     // Only the tenant mounted for this exact conversation may drive its tools;
-    // a bare `conversationId` never grants routing on its own.
+    // a bare `acpSessionId` never grants routing on its own.
     const conv =
       request.tenantKey !== undefined
-        ? this.tenants.get(request.tenantKey)
+        ? this.tenants.get(request.tenantKey)?.conv
         : undefined
     if (conv === undefined)
       return toolError('No harness turn is waiting for this tool call.')
+    const session = conv.session
     if (
-      request.conversationId !== undefined &&
-      (conv.sessionId === undefined ||
-        request.conversationId !== conv.sessionId)
+      request.acpSessionId !== undefined &&
+      (session === undefined || request.acpSessionId !== session.sessionId)
     )
       return toolError('Tenant session mismatch.')
     const turn = conv.turn
@@ -2027,7 +2064,7 @@ export class AntigravityRuntime {
     const relayAfterMs =
       this.host.relayAfterMs ??
       this.host.config.relayAfterMs ??
-      defaults.relayAfterMs
+      DEFAULT_CONFIG.relayAfterMs
     if (request.name === AWAIT_TOOL_NAME) {
       const callId =
         typeof request.arguments.call_id === 'string'
@@ -2053,12 +2090,7 @@ export class AntigravityRuntime {
         ? rawTarget.slice(AGENT_TOOL_PREFIX.length)
         : rawTarget
       const rawArgs = request.arguments.arguments
-      args =
-        rawArgs !== null &&
-        typeof rawArgs === 'object' &&
-        !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {}
+      args = isRecord(rawArgs) ? rawArgs : {}
     }
     if (!conv.toolNames.has(name))
       return toolError(`The harness has no tool named ${name}.`)
@@ -2080,7 +2112,7 @@ export class AntigravityRuntime {
 
   private hasLiveConversations(): boolean {
     for (const conv of this.conversations.values()) {
-      if (conv.sessionId !== undefined || !this.isIdle(conv)) return true
+      if (conv.session !== undefined || !this.isIdle(conv)) return true
     }
     return false
   }
@@ -2228,20 +2260,16 @@ export function mapError(error: unknown): Error {
   }
   if (/timeout|timed out|deadline/i.test(message))
     return new LlmError(message, 'TIMEOUT', { cause: error })
-  if (
-    /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i.test(
-      message,
-    )
-  )
+  if (CONTEXT_WINDOW_RE.test(message))
     return new LlmError(message, 'CONTEXT_WINDOW_EXCEEDED', { cause: error })
-  if (/rate.?limit|429|too many requests|overloaded|capacity/i.test(message))
-    return new LlmError(message, 'RATE_LIMIT', { cause: error })
+  if (isExplicitQuotaError(message))
+    return new LlmError(message, 'QUOTA', { cause: error })
   if (
-    /quota|resource.?exhausted|limit reached|exceeded your|prepaid\s+balance|spend\s+cap|insufficient\s+(?:funds|credits?|balance)|billing\s+(?:limit|exhausted|disabled|required)/i.test(
+    /resource.?exhausted|rate.?limit|429|too many requests|overloaded|capacity/i.test(
       message,
     )
   )
-    return new LlmError(message, 'QUOTA', { cause: error })
+    return new LlmError(message, 'RATE_LIMIT', { cause: error })
   if (
     /\binvalid_argument\b|unable to process input image|http\s+400|\(code\s+400\)|invalid\s+(?:image|request|argument)/i.test(
       message,

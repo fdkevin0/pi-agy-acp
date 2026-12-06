@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { atomicWriteFile } from './util.ts'
+import { atomicWriteFile, isRecord } from './util.ts'
 
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
@@ -42,7 +42,7 @@ export interface Config {
   quotaTtlMs: number
 }
 
-export const defaults: Config = {
+export const DEFAULT_CONFIG: Config = {
   provider: 'antigravity-acp',
   displayName: 'Antigravity ACP',
   command: '',
@@ -76,9 +76,7 @@ const SETTINGS_FILE = 'settings.json'
 export function readJson(path: string): Record<string, unknown> {
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {}
+    return isRecord(parsed) ? parsed : {}
   } catch {
     return {}
   }

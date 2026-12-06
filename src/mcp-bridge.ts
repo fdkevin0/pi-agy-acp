@@ -18,15 +18,61 @@ import {
 } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { ToolSchema } from './protocol.ts'
-import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './history.ts'
-import { digest } from './util.ts'
+import { digest, isRecord } from './util.ts'
 import { VERSION } from './version.ts'
+
+/** Server name under which Pi tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
+export const MCP_SERVER_NAME = 'pi'
+/** Agent-visible prefix of every Pi tool. */
+export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
+/** Fallback MCP tool name for invoking any Pi tool omitted from direct declarations. */
+export const CALL_TOOL_NAME = 'pi_call_tool'
+/** Tool the agent calls to keep waiting on a relayed Pi tool result. */
+export const AWAIT_TOOL_NAME = 'pi_await_result'
 
 /** One tool schema advertised over MCP. */
 export interface BridgeTool {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+}
+
+/** MCP descriptor of {@link AWAIT_TOOL_NAME}. */
+export const AWAIT_TOOL: BridgeTool = {
+  name: AWAIT_TOOL_NAME,
+  description:
+    'Wait for the result of a harness tool call that reported it is still running. Call this only when a tool result tells you to, passing the call_id it gave.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      call_id: {
+        type: 'string',
+        description: 'The call id from the still-running notice.',
+      },
+    },
+    required: ['call_id'],
+  },
+}
+
+/** MCP descriptor of {@link CALL_TOOL_NAME} (~340B, stays below agy's lazy cutoff). */
+export const CALL_TOOL: BridgeTool = {
+  name: CALL_TOOL_NAME,
+  description:
+    'Invoke any harness tool by exact name when mcp_pi_<name> is absent from your direct tool declarations.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: {
+        type: 'string',
+        description: 'Exact Pi tool name without mcp_pi_ prefix.',
+      },
+      arguments: {
+        type: 'object',
+        description: 'Arguments object matching that tool schema.',
+      },
+    },
+    required: ['name'],
+  },
 }
 
 /** One MCP content item returned to the agent. */
@@ -45,7 +91,7 @@ export interface BridgeCallRequest {
   /** Tenant key taken from the request path, when the session registered one. */
   tenantKey: string | undefined
   /** ACP session id the agent reported in `_meta`, when present. */
-  conversationId: string | undefined
+  acpSessionId: string | undefined
   /** MCP tool name without any agent-side prefix. */
   name: string
   /** Parsed tool arguments. */
@@ -355,7 +401,7 @@ export class McpBridge {
     const name = typeof params.name === 'string' ? params.name : ''
     const args = isRecord(params.arguments) ? params.arguments : {}
     const progressToken = meta.progressToken
-    const conversationId =
+    const acpSessionId =
       typeof meta[CONVERSATION_META_KEY] === 'string'
         ? (meta[CONVERSATION_META_KEY] as string)
         : undefined
@@ -428,7 +474,7 @@ export class McpBridge {
       try {
         result = await this.router.callTool({
           tenantKey,
-          conversationId,
+          acpSessionId,
           name,
           arguments: args,
           signal: controller.signal,
@@ -468,10 +514,6 @@ interface RpcRequest {
   id: string | number
   method: string
   params?: unknown
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
 class HttpError extends Error {
@@ -573,10 +615,9 @@ function shortenText(text: string, maxChars: number): string {
 function compactSchemaNode(value: unknown, maxDescChars: number): unknown {
   if (Array.isArray(value))
     return value.map((item) => compactSchemaNode(item, maxDescChars))
-  if (value === null || typeof value !== 'object') return value
-  const record = value as Record<string, unknown>
+  if (!isRecord(value)) return value
   const out: Record<string, unknown> = {}
-  for (const [key, entry] of Object.entries(record)) {
+  for (const [key, entry] of Object.entries(value)) {
     if (key === 'description' && typeof entry === 'string') {
       if (maxDescChars > 0) out[key] = shortenText(entry, maxDescChars)
       continue
