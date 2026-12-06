@@ -17,11 +17,12 @@ import type {
 import type {
   ContentBlock,
   GenerateOptions,
+  LlmErrorCode,
   RequestMessage,
   StreamChunk,
 } from './protocol.ts'
 import { LlmError } from './protocol.ts'
-import { digest } from './util.ts'
+import { digest, isRecord } from './util.ts'
 
 export function requestMessages(messages: Message[]): RequestMessage[] {
   let leadingSystem = true
@@ -83,7 +84,7 @@ export function requestMessages(messages: Message[]): RequestMessage[] {
 
 function errorMessage(
   message: string | undefined,
-  code?: string,
+  code?: LlmErrorCode,
 ): string | undefined {
   if (
     code === 'CONTEXT_WINDOW_EXCEEDED' &&
@@ -151,17 +152,13 @@ export function streamPi(
       // the original tools; passing `tools: []` explicitly disables them.
       const replacement = await options.onPayload?.(request, model)
       if (replacement !== undefined) {
-        if (
-          replacement === null ||
-          typeof replacement !== 'object' ||
-          Array.isArray(replacement)
-        ) {
+        if (!isRecord(replacement)) {
           throw new LlmError(
             'onPayload must return a payload object or undefined',
             'INVALID_PAYLOAD',
           )
         }
-        const candidate = replacement as Record<string, unknown>
+        const candidate = replacement
         if (
           typeof candidate.model !== 'string' ||
           candidate.model.trim().length === 0

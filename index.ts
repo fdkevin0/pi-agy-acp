@@ -7,22 +7,22 @@ import {
 import { AntigravityRuntime, type RuntimeHost } from './src/runtime.ts'
 import {
   asQuotaDisplay,
+  DEFAULT_CONFIG,
   DEFAULT_QUOTA_DISPLAY,
-  defaults,
   readQuotaDisplayPreference,
   writeQuotaDisplayPreference,
   type QuotaDisplay,
 } from './src/config.ts'
 import { spawnAcp, runCommand } from './src/host.ts'
-import { streamPi } from './src/pi-stream.ts'
+import { streamPi, type StreamRuntime } from './src/pi-stream.ts'
 import {
   displayFraction,
   formatQuota,
   formatStatus,
   formatQuotaStatus,
-  quotaForModel,
 } from './src/format.ts'
-import type { QuotaSnapshot } from './src/quota.ts'
+import { quotaForModel, type QuotaSnapshot } from './src/quota.ts'
+import { abortable } from './src/util.ts'
 
 export default function (
   pi: ExtensionAPI,
@@ -31,13 +31,18 @@ export default function (
   const envQuotaDisplay = asQuotaDisplay(process.env.PI_AGY_QUOTA_DISPLAY)
   const debug = process.env.PI_AGY_DEBUG === '1'
   const config = {
-    ...defaults,
+    ...DEFAULT_CONFIG,
     command: process.env.PI_AGY_COMMAND || '',
     home: process.env.PI_AGY_HOME || '',
   }
   let refreshDepth = 0
-  const createRuntime = () =>
-    new AntigravityRuntime({
+  let uiEpoch = 0
+  let shutDown = false
+  let runtime!: AntigravityRuntime
+  let activeRuntime: AntigravityRuntime | undefined
+  let resetting: Promise<void> | undefined
+  const createRuntime = () => {
+    const instance: AntigravityRuntime = new AntigravityRuntime({
       config,
       spawnAcp: host.spawnAcp ?? spawnAcp,
       runCommand: host.runCommand ?? runCommand,
@@ -51,19 +56,38 @@ export default function (
           : () => {},
       },
       onModelsChanged: () => {
-        if (refreshDepth === 0) register()
+        if (refreshDepth === 0 && !shutDown && activeRuntime === instance)
+          register()
       },
     })
-  let runtime = createRuntime()
+    return instance
+  }
+  runtime = activeRuntime = createRuntime()
   const home = runtime.status().home
   let quotaDisplay: QuotaDisplay =
     envQuotaDisplay ??
     readQuotaDisplayPreference(home) ??
     DEFAULT_QUOTA_DISPLAY
-  const models = (): ProviderModelConfig[] => {
-    const input = runtime.catalog.inputModalities()
-    return runtime.catalog.list().map((m) => {
-      const efforts = runtime.catalog.effortsFor(m.id)
+  const waitForActiveRuntime = async (
+    signal?: AbortSignal,
+  ): Promise<AntigravityRuntime> => {
+    while (resetting) await abortable(resetting, signal)
+    if (shutDown || !activeRuntime)
+      throw new Error('Antigravity ACP runtime is disposed.')
+    return activeRuntime
+  }
+  const streamRuntime: StreamRuntime = {
+    async *stream(request) {
+      const current = await waitForActiveRuntime(request.signal)
+      yield* current.stream(request)
+    },
+  }
+  const models = (
+    target: AntigravityRuntime = activeRuntime ?? runtime,
+  ): ProviderModelConfig[] => {
+    const input = target.catalog.inputModalities()
+    return target.catalog.list().map((m) => {
+      const efforts = target.catalog.effortsFor(m.id)
       return {
         id: m.id,
         name: m.name,
@@ -82,7 +106,7 @@ export default function (
               }
             : undefined,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: runtime.contextWindowFor(m.id),
+        contextWindow: target.contextWindowFor(m.id),
         maxTokens: 65536,
       }
     })
@@ -95,39 +119,38 @@ export default function (
       apiKey: 'local-agy',
       models: models(),
       streamSimple: (model, context, options) =>
-        streamPi(runtime, model, context, options),
+        streamPi(streamRuntime, model, context, options),
       refreshModels: async (context) => {
         refreshDepth++
         try {
+          let current = activeRuntime
           if (context?.allowNetwork !== false && !context?.signal?.aborted) {
-            await runtime.warmup({
+            current = await waitForActiveRuntime(context?.signal)
+            await current.warmup({
               force: context?.force,
               signal: context?.signal,
             })
           }
-          return models()
+          return models(current ?? activeRuntime ?? runtime)
         } finally {
           refreshDepth--
         }
       },
     })
   register()
-  let uiEpoch = 0
-  let shutDown = false
-  let activeRuntime: AntigravityRuntime | undefined = runtime
-  let resetting: Promise<void> | undefined
   interface PendingSettle {
     runtime: AntigravityRuntime
-    epoch: number
     ctx: ExtensionContext
     model: ExtensionContext['model']
   }
   let pendingSettle: PendingSettle | undefined
   const warned = new Set<string>()
-  const clearStatus = (ctx?: ExtensionContext) => {
+  const clearStatusDisplay = (ctx?: ExtensionContext) => {
+    if (!shutDown && ctx?.hasUI) ctx.ui.setStatus(config.provider, undefined)
+  }
+  const invalidatePendingUi = () => {
     uiEpoch++
     pendingSettle = undefined
-    if (!shutDown && ctx?.hasUI) ctx.ui.setStatus(config.provider, undefined)
   }
   const updateStatus = (
     ctx: ExtensionContext,
@@ -143,9 +166,8 @@ export default function (
       )
   }
   const reset = () => {
-    uiEpoch++
+    invalidatePendingUi()
     warned.clear()
-    pendingSettle = undefined
     activeRuntime = undefined
     if (resetting) return resetting
     const previous = runtime
@@ -163,7 +185,8 @@ export default function (
   pi.on('session_tree', () => activeRuntime?.resetConversations())
   pi.on('session_compact', () => activeRuntime?.resetConversations())
   pi.on('session_start', async (event, ctx) => {
-    clearStatus(ctx)
+    invalidatePendingUi()
+    clearStatusDisplay(ctx)
     const epoch = uiEpoch
     if (resetting) await resetting.catch(() => {})
     if (shutDown) return
@@ -173,10 +196,10 @@ export default function (
       updateStatus(ctx, activeRuntime?.quota.peek())
   })
   pi.on('session_shutdown', async (_event, ctx) => {
-    clearStatus(ctx)
+    invalidatePendingUi()
+    clearStatusDisplay(ctx)
     shutDown = true
     activeRuntime = undefined
-    pendingSettle = undefined
     if (resetting) await resetting.catch(() => {})
     await runtime.dispose()
   })
@@ -191,19 +214,19 @@ export default function (
       : undefined,
   )
   pi.on('model_select', (event, ctx) => {
-    const retarget =
+    clearStatusDisplay(ctx)
+    if (
+      event.model?.provider === config.provider &&
       pendingSettle &&
-      pendingSettle.runtime === activeRuntime &&
-      pendingSettle.epoch === uiEpoch &&
-      event.model?.provider === config.provider
-        ? pendingSettle
-        : undefined
-    clearStatus(ctx)
-    if (retarget) {
-      retarget.epoch = uiEpoch
-      retarget.ctx = ctx
-      retarget.model = event.model
-      pendingSettle = retarget
+      pendingSettle.runtime === activeRuntime
+    ) {
+      // Advance uiEpoch so in-flight session_start or command updates cannot
+      // overwrite the new model, while retargeting the active settled check.
+      uiEpoch++
+      pendingSettle.ctx = ctx
+      pendingSettle.model = event.model
+    } else {
+      invalidatePendingUi()
     }
     updateStatus(ctx, activeRuntime?.quota.peek(), event.model)
   })
@@ -213,14 +236,12 @@ export default function (
     const current = activeRuntime
     if (!current || !ctx.hasUI || ctx.model?.provider !== config.provider) return
     if (pendingSettle?.runtime === current) {
-      pendingSettle.epoch = uiEpoch
       pendingSettle.ctx = ctx
       pendingSettle.model = ctx.model
       return
     }
     const state: PendingSettle = {
       runtime: current,
-      epoch: uiEpoch,
       ctx,
       model: ctx.model,
     }
@@ -232,7 +253,6 @@ export default function (
           shutDown ||
           pendingSettle !== state ||
           state.runtime !== activeRuntime ||
-          state.epoch !== uiEpoch ||
           snapshot.status !== 'ok'
         )
           return
@@ -376,7 +396,7 @@ export default function (
         return
       }
       if (command === 'reset' && tokens.length === 1) {
-        clearStatus(ctx)
+        clearStatusDisplay(ctx)
         await reset()
         if (!shutDown) ctx.ui.notify('Antigravity ACP sessions reset', 'info')
         return

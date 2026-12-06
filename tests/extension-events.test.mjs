@@ -8,8 +8,8 @@ import { initTheme } from '@earendil-works/pi-coding-agent'
 import extension from '../index.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { binaryFingerprint } from '../src/preflight.ts'
-import { QuotaReader } from '../src/quota.ts'
-import { formatQuotaStatus, quotaForModel } from '../src/format.ts'
+import { QuotaReader, quotaForModel } from '../src/quota.ts'
+import { formatQuotaStatus } from '../src/format.ts'
 
 const provider = 'antigravity-acp'
 const tick = () => new Promise((resolve) => setImmediate(resolve))
@@ -1544,4 +1544,319 @@ test('/agy-acp refresh supports TUI loader cancellation and surfaces errors clea
   await h.command.handler('refresh', tuiCtx)
   assert.equal(h.notices.at(-1).level, 'error')
   assert.match(h.notices.at(-1).text, /Antigravity model refresh failed:.*agy offline/)
+})
+
+test('streamSimple and refreshModels wait for in-flight reset, honor abort, and fail cleanly after shutdown', async (t) => {
+  const spawnAcp = () => {
+    const stdout = new PassThrough()
+    const exited = Promise.withResolvers()
+    const handlers = {
+      initialize: (id) => {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              protocolVersion: 1,
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          })}\n`,
+        )
+      },
+      'session/new': (id) => {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              sessionId: 's-after-reset',
+              configOptions: [
+                {
+                  id: 'model',
+                  options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+                },
+              ],
+            },
+          })}\n`,
+        )
+      },
+      'session/set_config_option': (id) => {
+        stdout.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id, result: { configOptions: [] } })}\n`,
+        )
+      },
+      'session/prompt': (id) => {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 's-after-reset',
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: 'ok-after-reset' },
+              },
+            },
+          })}\n`,
+        )
+        stdout.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })}\n`,
+        )
+      },
+      'session/close': (id) => {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: {} })}\n`)
+      },
+    }
+    return {
+      stdout,
+      exited: exited.promise,
+      stderrTail: () => '',
+      terminate: () => exited.resolve({ code: 0, signal: null }),
+      stdin: new Writable({
+        write(data, _encoding, done) {
+          const req = JSON.parse(data)
+          handlers[req.method](req.id)
+          done()
+        },
+      }),
+    }
+  }
+  const h = harness(t, {
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    spawnAcp,
+  })
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const transcript = {
+    messages: [{ role: 'user', content: 'hi', timestamp: 1 }],
+  }
+
+  const resetDone = h.command.handler('reset', h.ctx)
+  const refreshedPromise = h.registrations[0].refreshModels({
+    allowNetwork: true,
+    force: true,
+  })
+  const stream = h.registrations[0].streamSimple(model, transcript, {
+    sessionId: 'post-reset-stream',
+  })
+  const abortedController = new AbortController()
+  const abortedStream = h.registrations[0].streamSimple(model, transcript, {
+    sessionId: 'aborted-during-reset',
+    signal: abortedController.signal,
+  })
+  abortedController.abort(new Error('cancelled'))
+
+  const [, refreshed, streamResult, abortedResult] = await Promise.all([
+    resetDone,
+    refreshedPromise,
+    stream.result(),
+    abortedStream.result(),
+  ])
+  assert.deepEqual(
+    refreshed.map((m) => m.id),
+    ['gemini-4-argon'],
+  )
+  assert.equal(streamResult.stopReason, 'stop')
+  assert.equal(streamResult.content[0].text, 'ok-after-reset')
+  assert.equal(abortedResult.stopReason, 'aborted')
+
+  await h.handlers.get('session_shutdown')({}, h.ctx)
+  await assert.rejects(
+    h.registrations[0].refreshModels({ allowNetwork: true, force: true }),
+    /disposed/,
+  )
+  const shutdownResult = await h.registrations[0]
+    .streamSimple(model, transcript, { sessionId: 'after-shutdown' })
+    .result()
+  assert.equal(shutdownResult.stopReason, 'error')
+  assert.match(shutdownResult.errorMessage, /disposed/)
+})
+
+test('intra-provider model_select retargets pending settle while invalidating in-flight quota command status', async (t) => {
+  const query = Promise.withResolvers()
+  const runCommand = t.mock.fn(() => query.promise)
+  const h = harness(t, { runCommand })
+
+  h.handlers.get('agent_settled')({}, h.ctx)
+  const quotaCmd = h.command.handler('quota', h.ctx)
+  const nextModel = {
+    provider,
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+  }
+  h.handlers.get('model_select')({ model: nextModel }, { ...h.ctx, model: nextModel })
+
+  query.resolve(usageOutput(liveGroups(0.1)))
+  await quotaCmd
+  await tick()
+
+  assert.equal(h.statuses.at(-1), 'AGY 20%')
+  assert.equal(h.notices.length, 1)
+  assert.match(h.notices[0].text, /Antigravity Quota/)
+})
+
+test('pre-aborted streamSimple settles parked session turn and delivers finish(aborted) chunk', async (t) => {
+  const cancelled = Promise.withResolvers()
+  let mcpServer
+  let promptId
+  const spawnAcp = () => {
+    const stdout = new PassThrough()
+    const exited = Promise.withResolvers()
+    const handlers = {
+      initialize: (req) => {
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              protocolVersion: 1,
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+              agentCapabilities: { promptCapabilities: { image: true } },
+            },
+          })}\n`,
+        )
+      },
+      'session/new': (req) => {
+        mcpServer = req.params.mcpServers[0]
+        stdout.write(
+          `${JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: {
+              sessionId: 's-parked',
+              configOptions: [
+                {
+                  id: 'model',
+                  options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+                },
+              ],
+            },
+          })}\n`,
+        )
+      },
+      'session/set_config_option': (req) => {
+        stdout.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`,
+        )
+      },
+      'session/prompt': (req) => {
+        promptId = req.id
+        void fetch(mcpServer.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            [mcpServer.headers[0].name]: mcpServer.headers[0].value,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'echo',
+              arguments: {},
+              _meta: { 'antigravity.google/conversation_id': 's-parked' },
+            },
+          }),
+        }).catch(() => {})
+      },
+      'session/cancel': () => {
+        stdout.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'cancelled' } })}\n`,
+        )
+        cancelled.resolve()
+      },
+      'session/close': (req) => {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+      },
+    }
+    return {
+      stdout,
+      exited: exited.promise,
+      stderrTail: () => '',
+      terminate: () => exited.resolve({ code: 0, signal: null }),
+      stdin: new Writable({
+        write(data, _encoding, done) {
+          const req = JSON.parse(data)
+          handlers[req.method](req)
+          done()
+        },
+      }),
+    }
+  }
+  const h = harness(t, {
+    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    spawnAcp,
+  })
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const transcript = {
+    messages: [
+      {
+        role: 'system',
+        content: 'Test',
+        timestamp: 0,
+        toolsAdded: [
+          {
+            name: 'echo',
+            description: 'echo tool',
+            parameters: { type: 'object', properties: {} },
+          },
+        ],
+      },
+      { role: 'user', content: 'run tool', timestamp: 1 },
+    ],
+  }
+
+  const parked = await h.registrations[0]
+    .streamSimple(model, transcript, { sessionId: 'parked-session' })
+    .result()
+  assert.equal(parked.stopReason, 'toolUse')
+  await h.command.handler('status', h.ctx)
+  assert.match(h.notices.at(-1).text, /1 live · 1 active turn\(s\)/)
+
+  const providerEvents = []
+  const aborted = await h.registrations[0]
+    .streamSimple(model, transcript, {
+      sessionId: 'parked-session',
+      signal: AbortSignal.abort(),
+      onProviderStreamEvent: (chunk) => {
+        providerEvents.push(chunk)
+      },
+    })
+    .result()
+  await cancelled.promise
+  assert.equal(aborted.stopReason, 'aborted')
+  assert.deepEqual(providerEvents, [
+    {
+      type: 'finish',
+      reason: {
+        kind: 'aborted',
+        failure: { message: 'Request aborted', code: 'ABORTED' },
+      },
+    },
+  ])
+  await h.command.handler('status', h.ctx)
+  assert.match(h.notices.at(-1).text, /1 live · 0 active turn\(s\)/)
 })

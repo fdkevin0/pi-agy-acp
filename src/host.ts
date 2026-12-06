@@ -183,7 +183,7 @@ export const spawnAcp: AcpSpawner = (argv, cwd) => {
 
 export const runCommand: CommandRunner = (
   argv: readonly string[],
-  timeout: number,
+  timeoutMs: number,
   options?: CommandOptions,
 ): Promise<CommandOutput> =>
   new Promise((resolve) => {
@@ -261,7 +261,7 @@ export const runCommand: CommandRunner = (
     const onSignalAbort = (): void => abort('signal')
     options?.signal?.addEventListener('abort', onSignalAbort, { once: true })
 
-    const timeoutTimer = setTimeout(() => abort('timeout'), timeout)
+    const timeoutTimer = setTimeout(() => abort('timeout'), timeoutMs)
     timeoutTimer.unref()
 
     child.stdout.on('data', (chunk: Buffer) => {

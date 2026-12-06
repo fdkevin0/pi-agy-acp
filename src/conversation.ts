@@ -19,37 +19,58 @@ import type {
   AcpPermissionRequest,
   AcpToolCallMeta,
 } from './acp-process.ts'
-import type {
-  BridgeCallRequest,
-  BridgeTool,
-  BridgeToolResult,
-} from './mcp-bridge.ts'
 import {
   AGENT_TOOL_PREFIX,
-  CALL_TOOL_NAME,
+  AWAIT_TOOL_NAME,
   MCP_SERVER_NAME,
-} from './history.ts'
-import { AsyncQueue, deferred, type Deferred } from './util.ts'
+  type BridgeCallRequest,
+  type BridgeToolResult,
+} from './mcp-bridge.ts'
+import { AsyncQueue, deferred, isRecord, type Deferred } from './util.ts'
 
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
-const AGENT_RETRY_NOTICE = /^\s*⚠\s*API error \(attempt \d+\)/
-/** Discarded-attempt prefix agy 1.5.23+ emits on retryable generation failures (`%s\n%s\nRetries remaining: %d`). */
-const DISCARDED_ATTEMPT_PREFIX = 'a response attempt was discarded'
-/** Standalone retry guidance agy 1.5.23+ pairs with combined reasoning+output limit discards. */
-const REASONING_OUTPUT_LIMIT_TAIL =
-  'please keep your reasoning and response shorter'
-/** Internal retry notice agy emits when an upstream stream is interrupted mid-turn. */
-const STREAM_INTERRUPTED =
-  'the stream was interrupted. please continue the task you were working on.'
-/** Internal retry notice agy emits when a model response contains neither text nor tool calls. */
-const EMPTY_MODEL_OUTPUT =
-  'model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again'
-const EMPTY_MODEL_OUTPUT_BODY =
-  'model output must contain either output text or tool calls, these cannot both be empty, please try again'
-/** Generic retry notice prefix paired with a trailing `Retries remaining: <N>`. */
-const PROBLEM_RETRY_PREFIX = 'there was a problem'
+const TRANSPORT_RETRY_NOTICE_RE = /^\s*⚠\s*API error \(attempt \d+\)/
 /** Cap on held characters while waiting for `Retries remaining: <N>` after a generic retry prefix. */
 const MAX_PROBLEM_NOTICE_CHARS = 512
+
+/** Prefix-matched retry notices that require a trailing positive `Retries remaining: <N>`. */
+const RETRY_PREFIX_NOTICES = [
+  {
+    prefix: 'there was a problem',
+    pattern: /^there was a problem\b/,
+    minHoldPrefix: 'there was',
+  },
+  {
+    prefix: 'a response attempt was discarded',
+    pattern: /^a response attempt was discarded\b/,
+    minHoldPrefix: 'a response attempt',
+  },
+] as const
+
+/** Full-line internal retry and output-cap notices with an optional `Retries remaining: <N>` footer. */
+const EXACT_RETRY_NOTICES: readonly {
+  readonly text: string
+  readonly minHoldPrefix: string
+  readonly stripPeriods?: boolean
+}[] = [
+  {
+    text: 'please keep your reasoning and response shorter',
+    minHoldPrefix: 'please keep your reasoning',
+    stripPeriods: true,
+  },
+  {
+    text: 'the stream was interrupted. please continue the task you were working on.',
+    minHoldPrefix: 'the stream',
+  },
+  {
+    text: 'model output error: model output must contain either output text or tool calls, these cannot both be empty, please try again',
+    minHoldPrefix: 'model output',
+  },
+  {
+    text: 'model output must contain either output text or tool calls, these cannot both be empty, please try again',
+    minHoldPrefix: 'model output',
+  },
+]
 
 /** Collapse agy's warning mark, line-leading `Error:`, and line breaks so notices match across chunks. */
 function noticeText(raw: string): string {
@@ -62,22 +83,25 @@ function noticeText(raw: string): string {
 }
 
 /**
- * Classify text against agy's internal retry and output-cap continuation notices.
+ * Classify text against agy's internal transport, retry, and output-cap notices.
  * `drop` is only an internal notice, `hold` is still a prefix of one, `emit` is model text.
  */
-export function classifyOutputLimitNotice(
+export function classifyAgentRetryNotice(
   raw: string,
 ): 'drop' | 'hold' | 'emit' {
+  if (TRANSPORT_RETRY_NOTICE_RE.test(raw)) return 'drop'
   const text = noticeText(raw)
   if (text.length === 0) return raw.includes('⚠') ? 'hold' : 'emit'
   // Terminal exhaustion (`Retries remaining: 0`) must surface immediately instead of being dropped or held.
   if (/\bretries remaining:\s*0+$/i.test(text)) return 'emit'
-  if (/^there was a problem\b/.test(text)) {
-    if (/\bretries remaining:\s*[1-9]\d*$/.test(text)) return 'drop'
-    return text.length <= MAX_PROBLEM_NOTICE_CHARS ? 'hold' : 'emit'
+  for (const notice of RETRY_PREFIX_NOTICES) {
+    if (notice.pattern.test(text)) {
+      if (/\bretries remaining:\s*[1-9]\d*$/.test(text)) return 'drop'
+      return text.length <= MAX_PROBLEM_NOTICE_CHARS ? 'hold' : 'emit'
+    }
+    if (notice.prefix.startsWith(text) && text.startsWith(notice.minHoldPrefix))
+      return 'hold'
   }
-  if (PROBLEM_RETRY_PREFIX.startsWith(text) && text.startsWith('there was'))
-    return 'hold'
   const stripped = text.replace(/\s*retries remaining:\s*\d*\s*$/i, '').trim()
   const retry = text.slice(stripped.length).trim()
   if (retry.length > 0 && !/^retries remaining:\s*\d*$/i.test(retry))
@@ -87,85 +111,25 @@ export function classifyOutputLimitNotice(
     return /^retries remaining:\s*$/i.test(text) ? 'hold' : 'emit'
   }
   const normalized = stripped.replace(/\./g, '').replace(/\s+/g, ' ').trim()
-  if (
-    normalized === REASONING_OUTPUT_LIMIT_TAIL ||
-    stripped === STREAM_INTERRUPTED ||
-    stripped === EMPTY_MODEL_OUTPUT ||
-    stripped === EMPTY_MODEL_OUTPUT_BODY
-  ) {
-    if (retry.length === 0 || /^retries remaining:\s*[1-9]\d*$/i.test(retry))
-      return 'drop'
-    return /^retries remaining:\s*$/i.test(retry) ? 'hold' : 'emit'
+  for (const notice of EXACT_RETRY_NOTICES) {
+    const candidate = notice.stripPeriods ? normalized : stripped
+    if (candidate === notice.text) {
+      if (retry.length === 0 || /^retries remaining:\s*[1-9]\d*$/i.test(retry))
+        return 'drop'
+      return /^retries remaining:\s*$/i.test(retry) ? 'hold' : 'emit'
+    }
   }
-  if (/^a response attempt was discarded\b/.test(text)) {
-    if (/\bretries remaining:\s*[1-9]\d*$/.test(text)) return 'drop'
-    return text.length <= MAX_PROBLEM_NOTICE_CHARS ? 'hold' : 'emit'
+  for (const notice of EXACT_RETRY_NOTICES) {
+    const candidate = notice.stripPeriods ? normalized : stripped
+    if (
+      notice.text.startsWith(candidate) &&
+      candidate.startsWith(notice.minHoldPrefix)
+    )
+      return 'hold'
   }
-  if (
-    DISCARDED_ATTEMPT_PREFIX.startsWith(text) &&
-    text.startsWith('a response attempt')
-  )
-    return 'hold'
-  if (
-    REASONING_OUTPUT_LIMIT_TAIL.startsWith(normalized) &&
-    normalized.startsWith('please keep your reasoning')
-  )
-    return 'hold'
-  if (
-    STREAM_INTERRUPTED.startsWith(stripped) &&
-    stripped.startsWith('the stream')
-  )
-    return 'hold'
-  if (
-    (EMPTY_MODEL_OUTPUT.startsWith(stripped) ||
-      EMPTY_MODEL_OUTPUT_BODY.startsWith(stripped)) &&
-    stripped.startsWith('model output')
-  )
-    return 'hold'
   if ('retries remaining:'.startsWith(text) && text.startsWith('retries'))
     return 'hold'
   return 'emit'
-}
-
-/** Tool the agent calls to keep waiting on a relayed Pi tool result. */
-export const AWAIT_TOOL_NAME = 'pi_await_result'
-
-/** MCP descriptor of {@link AWAIT_TOOL_NAME}. */
-export const AWAIT_TOOL: BridgeTool = {
-  name: AWAIT_TOOL_NAME,
-  description:
-    'Wait for the result of a harness tool call that reported it is still running. Call this only when a tool result tells you to, passing the call_id it gave.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      call_id: {
-        type: 'string',
-        description: 'The call id from the still-running notice.',
-      },
-    },
-    required: ['call_id'],
-  },
-}
-
-/** MCP descriptor of {@link CALL_TOOL_NAME} (~340B, stays below agy's lazy cutoff). */
-export const CALL_TOOL: BridgeTool = {
-  name: CALL_TOOL_NAME,
-  description:
-    'Invoke any harness tool by exact name when mcp_pi_<name> is absent from your direct tool declarations.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      name: {
-        type: 'string',
-        description: 'Exact Pi tool name without mcp_pi_ prefix.',
-      },
-      arguments: {
-        type: 'object',
-        description: 'Arguments object matching that tool schema.',
-      },
-    },
-    required: ['name'],
-  },
 }
 
 /** One tool call the agent issued and Pi has to run. */
@@ -189,9 +153,15 @@ const MAX_RELAY_BUFFER_CHARS = 65_536
 
 type RelayState = 'waiting' | 'unawaited' | 'notified'
 
-interface RelayEntry {
-  state: RelayState
-  resolved: boolean
+/** Cohesive per-call lifecycle state owned by one {@link AcpTurn}. */
+export interface ToolCallEntry {
+  readonly call: ParkedCall
+  /** Handed to Pi in a `tool-calls` step; awaiting Pi's tool result message. */
+  pending: boolean
+  /** MCP delivery ownership: idle (no active handler), waiting (active MCP handler), or delivered (committed). */
+  delivery: 'idle' | 'waiting' | 'delivered'
+  /** Relay lifecycle: waiting (gating `relayBuffer`) -> unawaited -> notified, or undefined when not relayed. */
+  relay: { state: RelayState; resolved: boolean } | undefined
 }
 
 /** One running ACP prompt turn. */
@@ -202,10 +172,8 @@ export class AcpTurn {
   releaseSignal: (() => void) | undefined
   readonly startedAt = performance.now()
   readonly events = new AsyncQueue<TurnEvent>()
-  /** Calls handed to Pi whose results have not arrived yet. */
-  readonly pendingCalls = new Map<string, ParkedCall>()
-  /** Calls the agent issued during this turn. */
-  readonly calls = new Map<string, ParkedCall>()
+  /** Calls the agent issued during this turn together with their pending, delivery, and relay state. */
+  readonly calls = new Map<string, ToolCallEntry>()
   /** Pi steps this turn has ended with `tool-calls`. */
   toolSteps = 0
   /** Tool steps completed inside the active `session/prompt` segment. */
@@ -220,17 +188,13 @@ export class AcpTurn {
   promptSettled: Promise<void> = Promise.resolve()
   usage?: AcpPromptResult['usage']
   /** Latest positive single-call context occupancy reported via `usage_update.used`. */
-  contextUsed?: number
+  contextTokens?: number
   /** Fallback single-call context occupancy decoded from same-turn `gen_metadata` (`estimated_tokens_used`). */
-  estimatedContextUsed?: number
+  estimatedContextTokens?: number
   /** Lower `gen_metadata.idx` bound owned by the active turn segment, or `null` when unobservable. */
   metaFloorIdx: number | null = 0
   /** Highest `steps.idx` already persisted before the active prompt segment started, or `null` when unobservable. */
   lastStepIdx: number | null = -1
-  /** Per-call relay lifecycle: waiting (gating `relayBuffer`) -> unawaited -> notified. */
-  private readonly relays = new Map<string, RelayEntry>()
-  /** Per-call MCP delivery ownership: absent (idle), waiting (active MCP handler), or delivered (committed). */
-  private readonly callDelivery = new Map<string, 'waiting' | 'delivered'>()
   /** Tool deltas and steering text deferred until an active MCP call returns a real result. */
   private readonly pendingSuffix: string[] = []
   /** Bounded output buffered while one or more calls are relayed. */
@@ -248,6 +212,26 @@ export class AcpTurn {
   /** @param turnTag - unique per-turn hex tag used in synthesized call ids (`agy_<turnTag>_<n>`). */
   constructor(turnTag: string) {
     this.turnTag = turnTag
+  }
+
+  /** Number of tool calls handed to Pi whose results have not arrived yet. */
+  get pendingCallCount(): number {
+    let count = 0
+    for (const entry of this.calls.values()) {
+      if (entry.pending) count++
+    }
+    return count
+  }
+
+  /** Whether `callId` was handed to Pi and still awaits its tool result. */
+  isPendingCall(callId: string): boolean {
+    return this.calls.get(callId)?.pending === true
+  }
+
+  /** Mark one parked call as handed off to Pi for execution. */
+  markPending(callId: string): void {
+    const entry = this.calls.get(callId)
+    if (entry !== undefined) entry.pending = true
   }
 
   /** Authoritative liveness of the underlying ACP `session/prompt` RPC. */
@@ -302,7 +286,12 @@ export class AcpTurn {
       argumentsJson: JSON.stringify(args),
       result: deferred<BridgeToolResult>(),
     }
-    this.calls.set(call.id, call)
+    this.calls.set(call.id, {
+      call,
+      pending: false,
+      delivery: 'idle',
+      relay: undefined,
+    })
     this.events.push({ kind: 'park', call })
     return call
   }
@@ -315,7 +304,13 @@ export class AcpTurn {
     signal: AbortSignal,
     commit?: BridgeCallRequest['commit'],
   ): Promise<BridgeToolResult> {
-    return this.awaitCall(this.park(name, args), relayAfterMs, signal, commit)
+    const call = this.park(name, args)
+    return this.awaitCall(
+      this.calls.get(call.id) as ToolCallEntry,
+      relayAfterMs,
+      signal,
+      commit,
+    )
   }
 
   /** Resume waiting on a previously parked call via `pi_await_result`, or return undefined if unknown. */
@@ -325,10 +320,9 @@ export class AcpTurn {
     signal: AbortSignal,
     commit?: BridgeCallRequest['commit'],
   ): Promise<BridgeToolResult> | undefined {
-    const call = this.calls.get(callId)
-    if (call === undefined) return undefined
-    const status = this.callDelivery.get(callId)
-    if (status === 'delivered') {
+    const entry = this.calls.get(callId)
+    if (entry === undefined) return undefined
+    if (entry.delivery === 'delivered') {
       return Promise.resolve({
         content: [
           {
@@ -338,7 +332,7 @@ export class AcpTurn {
         ],
       })
     }
-    if (status === 'waiting') {
+    if (entry.delivery === 'waiting') {
       return Promise.resolve({
         content: [
           {
@@ -356,29 +350,32 @@ export class AcpTurn {
       })
     }
     this.resumeRelay(callId)
-    return this.awaitCall(call, relayAfterMs, signal, commit)
+    return this.awaitCall(entry, relayAfterMs, signal, commit)
   }
 
   get isRelaying(): boolean {
-    for (const entry of this.relays.values()) {
-      if (entry.state === 'waiting') return true
+    for (const entry of this.calls.values()) {
+      if (entry.relay?.state === 'waiting') return true
     }
     return false
   }
 
   /** Record that `callId` timed out into a relay notice and awaits `pi_await_result`. */
   markRelayed(callId: string): void {
-    const prev = this.relays.get(callId)
-    this.relays.set(callId, {
+    const entry = this.calls.get(callId)
+    if (entry === undefined) return
+    entry.relay = {
       state: 'waiting',
-      resolved: prev?.resolved ?? false,
-    })
+      resolved: entry.relay?.resolved ?? false,
+    }
   }
 
   /** Clear one relayed call when `pi_await_result` resumes it, flushing buffered output once all waits clear. */
   resumeRelay(callId: string): void {
-    const wasWaiting = this.relays.get(callId)?.state === 'waiting'
-    this.relays.delete(callId)
+    const entry = this.calls.get(callId)
+    if (entry === undefined) return
+    const wasWaiting = entry.relay?.state === 'waiting'
+    entry.relay = undefined
     if (wasWaiting && !this.isRelaying) this.flushRelayBuffer()
   }
 
@@ -394,8 +391,12 @@ export class AcpTurn {
   ):
     | { resumed: true }
     | { resumed: false; pending: ParkedCall[]; suffix: string } {
-    const pending = [...this.pendingCalls.values()]
-    this.pendingCalls.clear()
+    const pending: ParkedCall[] = []
+    for (const entry of this.calls.values()) {
+      if (!entry.pending) continue
+      entry.pending = false
+      pending.push(entry.call)
+    }
     if (!this.isPromptActive) {
       const carried = this.consumePendingSuffix()
       return {
@@ -408,8 +409,8 @@ export class AcpTurn {
     for (const call of pending) {
       const result = results.get(call.id)
       if (result === undefined) continue
-      const entry = this.relays.get(call.id)
-      if (entry !== undefined) entry.resolved = true
+      const entry = this.calls.get(call.id)
+      if (entry?.relay !== undefined) entry.relay.resolved = true
       call.result.resolve(result)
     }
     return { resumed: true }
@@ -435,18 +436,22 @@ export class AcpTurn {
       this.clearRelay()
       return { kind: 'premature' }
     }
-    const ids = [...this.relays.keys()]
+    const ids: string[] = []
+    for (const [id, entry] of this.calls) {
+      if (entry.relay !== undefined) ids.push(id)
+    }
     this.clearRelay()
     return ids.length > 0 ? { kind: 'note', ids } : { kind: 'ok' }
   }
 
   private async awaitCall(
-    call: ParkedCall,
+    entry: ToolCallEntry,
     relayAfterMs: number,
     signal: AbortSignal,
     commit?: BridgeCallRequest['commit'],
   ): Promise<BridgeToolResult> {
-    this.callDelivery.set(call.id, 'waiting')
+    const { call } = entry
+    entry.delivery = 'waiting'
     let timer: ReturnType<typeof setTimeout> | undefined
     const relay = new Promise<'relay'>((resolve) => {
       timer = setTimeout(() => resolve('relay'), relayAfterMs)
@@ -474,11 +479,10 @@ export class AcpTurn {
         return relayNotice(call)
       }
       return commit !== undefined
-        ? commit(() => this.deliverCallResult(call.id, outcome))
-        : this.deliverCallResult(call.id, outcome)
+        ? commit(() => this.deliverCallResult(entry, outcome))
+        : this.deliverCallResult(entry, outcome)
     } finally {
-      if (this.callDelivery.get(call.id) === 'waiting')
-        this.callDelivery.delete(call.id)
+      if (entry.delivery === 'waiting') entry.delivery = 'idle'
       if (timer !== undefined) clearTimeout(timer)
       if (onAbort !== undefined) signal.removeEventListener('abort', onAbort)
     }
@@ -497,23 +501,21 @@ export class AcpTurn {
    * and attach deferred harness suffixes plus a one-time completion update for resolved unretrieved relays.
    */
   private deliverCallResult(
-    callId: string,
+    entry: ToolCallEntry,
     result: BridgeToolResult,
   ): BridgeToolResult {
-    this.callDelivery.set(callId, 'delivered')
-    this.relays.delete(callId)
+    entry.delivery = 'delivered'
+    entry.relay = undefined
     this.releaseRelayWait()
     const notes: string[] = []
     const suffix = this.consumePendingSuffix()
     if (suffix.length > 0) notes.push(suffix)
     const completedLines: string[] = []
-    for (const [id, entry] of this.relays) {
-      if (entry.state !== 'unawaited' || !entry.resolved) continue
-      entry.state = 'notified'
-      const completed = this.calls.get(id)
-      if (completed === undefined) continue
+    for (const other of this.calls.values()) {
+      if (other.relay?.state !== 'unawaited' || !other.relay.resolved) continue
+      other.relay.state = 'notified'
       completedLines.push(
-        `[tool completed: ${completed.id} (${completed.name}) — call ${AGENT_TOOL_PREFIX}${AWAIT_TOOL_NAME} with {"call_id":"${completed.id}"} to read its result]`,
+        `[tool completed: ${other.call.id} (${other.call.name}) — call ${AGENT_TOOL_PREFIX}${AWAIT_TOOL_NAME} with {"call_id":"${other.call.id}"} to read its result]`,
       )
     }
     if (completedLines.length > 0) {
@@ -533,16 +535,16 @@ export class AcpTurn {
 
   /** Release all relay tracking, deferred suffixes, and buffered output. */
   private clearRelay(): void {
-    this.relays.clear()
+    for (const entry of this.calls.values()) entry.relay = undefined
     this.pendingSuffix.length = 0
     this.clearRelayBuffer()
   }
 
   private releaseRelayWait(): void {
     let released = false
-    for (const entry of this.relays.values()) {
-      if (entry.state === 'waiting') {
-        entry.state = 'unawaited'
+    for (const entry of this.calls.values()) {
+      if (entry.relay?.state === 'waiting') {
+        entry.relay.state = 'unawaited'
         released = true
       }
     }
@@ -592,7 +594,7 @@ export class AcpTurn {
       Number.isFinite(update.used) &&
       update.used > 0
     ) {
-      this.contextUsed = update.used
+      this.contextTokens = update.used
       return
     }
     const text =
@@ -614,12 +616,7 @@ export class AcpTurn {
    */
   private consumeMessage(text: string): void {
     const combined = this.noticeHold + text
-    if (AGENT_RETRY_NOTICE.test(combined)) {
-      this.noticeHold = ''
-      this.retryNotices++
-      return
-    }
-    const kind = classifyOutputLimitNotice(combined)
+    const kind = classifyAgentRetryNotice(combined)
     if (kind === 'hold') {
       this.noticeHold = combined
       return
@@ -641,7 +638,7 @@ export class AcpTurn {
     if (this.noticeHold.length === 0) return ''
     const held = this.noticeHold
     this.noticeHold = ''
-    if (classifyOutputLimitNotice(held) === 'drop') {
+    if (classifyAgentRetryNotice(held) === 'drop') {
       this.retryNotices++
       return ''
     }
@@ -684,13 +681,13 @@ export class AcpTurn {
   private settleCalls(reason: string): void {
     this.releaseSignal?.()
     this.releaseSignal = undefined
-    for (const call of this.calls.values()) {
-      call.result.resolve({
+    for (const entry of this.calls.values()) {
+      entry.pending = false
+      entry.call.result.resolve({
         content: [{ type: 'text', text: reason }],
         isError: true,
       })
     }
-    this.pendingCalls.clear()
   }
 }
 
@@ -978,7 +975,7 @@ async function* stepChunks(
         if (turn.guard(undefined, signal) !== undefined) return
         for (const call of batch) {
           const blockIndex = index++
-          turn.pendingCalls.set(call.id, call)
+          turn.markPending(call.id)
           yield {
             type: 'block-start',
             index: blockIndex,
@@ -1017,8 +1014,8 @@ async function* stepChunks(
         ) {
           turn.continuations++
           turn.segmentToolSteps = 0
-          turn.contextUsed = undefined
-          turn.estimatedContextUsed = undefined
+          turn.contextTokens = undefined
+          turn.estimatedContextTokens = undefined
           turn.bindPrompt(host.continuePrompt())
           break
         }
@@ -1039,8 +1036,8 @@ async function* stepChunks(
             ? turn.segmentToolSteps + 1
             : turn.toolSteps + turn.continuations + 1
         const usage = toTokenUsage(turn.usage, segmentCalls, {
-          contextTokens: turn.contextUsed,
-          estimatedContextTokens: turn.estimatedContextUsed,
+          contextTokens: turn.contextTokens,
+          estimatedContextTokens: turn.estimatedContextTokens,
           lastSegmentUsage: event.result.usage ?? turn.usage,
         })
         if (usage !== undefined) yield { type: 'usage', usage }
@@ -1273,6 +1270,6 @@ export function isEmptyInput(rawInput: unknown): boolean {
   if (rawInput === undefined || rawInput === null) return true
   if (typeof rawInput === 'string') return rawInput.trim().length === 0
   if (Array.isArray(rawInput)) return rawInput.length === 0
-  if (typeof rawInput === 'object') return Object.keys(rawInput).length === 0
+  if (isRecord(rawInput)) return Object.keys(rawInput).length === 0
   return false
 }

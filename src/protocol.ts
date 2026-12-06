@@ -33,6 +33,21 @@ export interface TokenUsage {
   reasoningTokens?: number
   totalTokens: number
 }
+export type LlmErrorCode =
+  | 'ABORTED'
+  | 'AUTH'
+  | 'CONTEXT_WINDOW_EXCEEDED'
+  | 'EMPTY_RESPONSE'
+  | 'INVALID_PAYLOAD'
+  | 'INVALID_REQUEST'
+  | 'PROVIDER_ERROR'
+  | 'QUOTA'
+  | 'RATE_LIMIT'
+  | 'REFUSAL'
+  | 'SERVER'
+  | 'TIMEOUT'
+  | 'TRANSPORT'
+  | 'UNKNOWN_MODEL'
 export type StreamChunk =
   | {
       type: 'block-start'
@@ -53,12 +68,12 @@ export type StreamChunk =
       type: 'finish'
       reason: {
         kind: 'stop' | 'tool-calls' | 'max-tokens' | 'aborted' | 'error'
-        failure?: { message: string; code: string }
+        failure?: { message: string; code: LlmErrorCode }
       }
     }
 export class LlmError extends Error {
-  readonly code: string
-  constructor(message: string, code: string, options?: ErrorOptions) {
+  readonly code: LlmErrorCode
+  constructor(message: string, code: LlmErrorCode, options?: ErrorOptions) {
     super(message, options)
     this.code = code
   }

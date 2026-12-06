@@ -18,6 +18,11 @@ import {
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
+/** Whether `value` is a non-null, non-array object. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 /** A promise with externally exposed settlement. */
 export interface Deferred<T> {
   promise: Promise<T>

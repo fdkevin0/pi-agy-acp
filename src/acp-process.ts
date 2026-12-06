@@ -9,6 +9,7 @@
 
 import type { Readable, Writable } from 'node:stream'
 import { JsonRpcPeer, JsonRpcRemoteError } from './jsonrpc.ts'
+import { isRecord } from './util.ts'
 
 /** Minimal handle of a spawned ACP process. */
 export interface AcpChild {
@@ -131,8 +132,8 @@ export interface AcpTierInfo {
   upgradeUri?: string
 }
 
-/** `session/new` result. */
-export interface AcpNewSessionResult {
+/** `session/new` and `session/resume` result. */
+export interface AcpSessionResult {
   sessionId: string
   configOptions?: AcpConfigOption[]
   /** Full model inventory, including one entry per effort variant. */
@@ -269,8 +270,8 @@ export class AcpProcess {
     params: Record<string, unknown>,
     listener: AcpSessionListener,
     timeoutMs: number,
-  ): Promise<AcpNewSessionResult> {
-    const result = await this.link().request<AcpNewSessionResult>(
+  ): Promise<AcpSessionResult> {
+    const result = await this.link().request<AcpSessionResult>(
       'session/new',
       params,
       { timeoutMs },
@@ -291,8 +292,8 @@ export class AcpProcess {
     params: Record<string, unknown>,
     listener: AcpSessionListener,
     timeoutMs: number,
-  ): Promise<AcpNewSessionResult> {
-    const result = await this.link().request<AcpNewSessionResult>(
+  ): Promise<AcpSessionResult> {
+    const result = await this.link().request<AcpSessionResult>(
       'session/resume',
       params,
       { timeoutMs },
@@ -388,33 +389,18 @@ export class AcpProcess {
 
   private onNotification(method: string, params: unknown): void {
     if (method !== 'session/update') return
-    if (params === null || typeof params !== 'object' || Array.isArray(params))
-      return
-    const record = params as { sessionId?: unknown; update?: unknown }
-    if (
-      typeof record.sessionId !== 'string' ||
-      record.update === null ||
-      typeof record.update !== 'object' ||
-      Array.isArray(record.update)
-    )
-      return
+    if (!isRecord(params)) return
+    if (typeof params.sessionId !== 'string' || !isRecord(params.update)) return
     this.listeners
-      .get(record.sessionId)
-      ?.onUpdate(record.update as AcpSessionUpdate)
+      .get(params.sessionId)
+      ?.onUpdate(params.update as AcpSessionUpdate)
   }
 
   private onRequest(method: string, params: unknown): unknown {
     if (method === 'session/request_permission') {
-      if (
-        params === null ||
-        typeof params !== 'object' ||
-        Array.isArray(params)
-      )
+      if (!isRecord(params) || typeof params.sessionId !== 'string')
         return { outcome: { outcome: 'cancelled' } }
-      const record = params as { sessionId?: unknown }
-      if (typeof record.sessionId !== 'string')
-        return { outcome: { outcome: 'cancelled' } }
-      const request = params as AcpPermissionRequest
+      const request = params as unknown as AcpPermissionRequest
       const outcome = this.listeners
         .get(request.sessionId)
         ?.onPermission?.(request)

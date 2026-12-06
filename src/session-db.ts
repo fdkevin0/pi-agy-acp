@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import type { LlmErrorCode } from './protocol.ts'
 
 const EMPTY_BYTES = new Uint8Array(0)
 const MAX_VARINT_SHIFT = 63n
@@ -47,13 +48,15 @@ export type HiddenTurnErrorKind =
 
 export interface HiddenTurnError {
   kind: HiddenTurnErrorKind
-  code:
+  code: Extract<
+    LlmErrorCode,
     | 'QUOTA'
     | 'PROVIDER_ERROR'
     | 'RATE_LIMIT'
     | 'SERVER'
     | 'UNKNOWN_MODEL'
     | 'INVALID_REQUEST'
+  >
   message: string
   dirtySession?: boolean
   resetTimestamp?: string
@@ -395,12 +398,28 @@ function extractPayloadField(
   return undefined
 }
 
-const QUOTA_EXHAUSTED_RE =
-  /(?:"reason"\s*:\s*"QUOTA_EXHAUSTED"|\breason:QUOTA_EXHAUSTED\b)/
+/** Context-window overflow phrases shared with runtime error classification. */
+export const CONTEXT_WINDOW_RE =
+  /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i
+const HARD_QUOTA_RE =
+  /\bquota_exhausted\b|quota|prepaid\s+balance|spend\s+cap|insufficient\s+(?:funds|credits?|balance)|billing\s+(?:limit|exhausted|disabled|required)/i
+const SOFT_QUOTA_RE = /\bexceeded your\b|\blimit reached\b/i
+const RATE_LIMIT_PHRASE_RE = /\brate[\s-]+limit\b/i
+
+/**
+ * Whether an error payload or message explicitly indicates quota/billing
+ * exhaustion rather than a rate limit or context-window overflow.
+ */
+export function isExplicitQuotaError(text: string): boolean {
+  if (HARD_QUOTA_RE.test(text)) return true
+  if (!SOFT_QUOTA_RE.test(text)) return false
+  return !RATE_LIMIT_PHRASE_RE.test(text) && !CONTEXT_WINDOW_RE.test(text)
+}
+
 const INVALID_THINKING_SIG_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
 const RATE_LIMIT_RE =
-  /(?:HTTP\s+429|\(code\s+429\)|"code"\s*:\s*429|\bRESOURCE_EXHAUSTED\b)/
+  /(?:HTTP\s+429|\(code\s+429\)|"code"\s*:\s*429|\bRESOURCE_EXHAUSTED\b|\brate[\s-]+limit\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
 const NOT_FOUND_RE =
   /(?:HTTP\s+404|\(code\s+404\)|"code"\s*:\s*404|\bNOT_FOUND\b)/
 const INVALID_ARGUMENT_RE =
@@ -416,7 +435,7 @@ export function classifyStepErrorPayload(
 ): HiddenTurnError | undefined {
   if (typeof payload !== 'string' || payload.length === 0) return undefined
 
-  if (QUOTA_EXHAUSTED_RE.test(payload)) {
+  if (isExplicitQuotaError(payload)) {
     const resetTimestamp = extractPayloadField(payload, 'quotaResetTimeStamp')
     const rawDelay =
       extractPayloadField(payload, 'quotaResetDelay') ??

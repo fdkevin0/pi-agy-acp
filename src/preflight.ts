@@ -29,8 +29,6 @@ import { readJson } from './config.ts'
 import { removeArtifacts } from './session-db.ts'
 import { atomicWriteFile } from './util.ts'
 
-export { atomicWriteFile }
-
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'pi-bridge'
 /** Minimum official CLI version supported (`agy 1.5.23+`). */
@@ -496,7 +494,7 @@ export function prepareHome(
     syncOAuthToken(home, userHome, env)
   } catch (error) {
     onWarn?.(
-      `antigravity-acp: OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
+      `OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
     )
   }
   const settingsPath = join(appData, 'settings.json')

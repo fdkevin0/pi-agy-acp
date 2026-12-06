@@ -107,6 +107,72 @@ test('classifyStepErrorPayload classifies QUOTA_EXHAUSTED in both JSON and proto
   assert.equal(fromProto2?.kind, 'quota')
   assert.equal(fromProto2?.code, 'QUOTA')
   assert.equal(fromProto2?.retryAfterSeconds, 0.00025)
+
+  const combinedQuota = classifyStepErrorPayload(
+    'HTTP 429 RESOURCE_EXHAUSTED: QUOTA_EXHAUSTED',
+    false,
+  )
+  assert.equal(combinedQuota?.kind, 'quota')
+  assert.equal(combinedQuota?.code, 'QUOTA')
+
+  const usageLimit = classifyStepErrorPayload(
+    '5-hour usage limit reached',
+    false,
+  )
+  assert.equal(usageLimit?.kind, 'quota')
+  assert.equal(usageLimit?.code, 'QUOTA')
+
+  const usageLimitWith429 = classifyStepErrorPayload(
+    'HTTP 429 RESOURCE_EXHAUSTED: 5-hour usage limit reached',
+    false,
+  )
+  assert.equal(usageLimitWith429?.kind, 'quota')
+  assert.equal(usageLimitWith429?.code, 'QUOTA')
+
+  const bareResourceExhausted = classifyStepErrorPayload(
+    'RESOURCE_EXHAUSTED',
+    false,
+  )
+  assert.equal(bareResourceExhausted?.kind, 'rate_limit')
+  assert.equal(bareResourceExhausted?.code, 'RATE_LIMIT')
+
+  const rateLimitReached = classifyStepErrorPayload(
+    'rate limit reached',
+    false,
+  )
+  assert.equal(rateLimitReached?.kind, 'rate_limit')
+  assert.equal(rateLimitReached?.code, 'RATE_LIMIT')
+
+  const modifiedRateLimit1 = classifyStepErrorPayload(
+    'You have exceeded your current rate limit',
+    false,
+  )
+  assert.equal(modifiedRateLimit1?.kind, 'rate_limit')
+  assert.equal(modifiedRateLimit1?.code, 'RATE_LIMIT')
+
+  const modifiedRateLimit2 = classifyStepErrorPayload(
+    'HTTP 429: You exceeded your API rate limit',
+    false,
+  )
+  assert.equal(modifiedRateLimit2?.kind, 'rate_limit')
+  assert.equal(modifiedRateLimit2?.code, 'RATE_LIMIT')
+
+  const modifiedRateLimit3 = classifyStepErrorPayload(
+    'HTTP 429: You exceeded your per-minute rate limit',
+    false,
+  )
+  assert.equal(modifiedRateLimit3?.kind, 'rate_limit')
+  assert.equal(modifiedRateLimit3?.code, 'RATE_LIMIT')
+
+  // Context/token window limits must not misclassify as QUOTA in classifyStepErrorPayload.
+  assert.equal(
+    classifyStepErrorPayload('context window limit reached', false),
+    undefined,
+  )
+  assert.equal(
+    classifyStepErrorPayload('token limit reached', false),
+    undefined,
+  )
 })
 
 test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE variants and marks dirtySession', () => {

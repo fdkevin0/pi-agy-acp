@@ -15,7 +15,7 @@ import type {
   AcpTierInfo,
 } from './acp-process.ts'
 import { asEffort, EFFORTS, type Effort } from './config.ts'
-import { atomicWriteFile } from './util.ts'
+import { atomicWriteFile, isRecord } from './util.ts'
 
 /** One advertised model family. */
 export interface CatalogModel {
@@ -35,7 +35,7 @@ export function flattenConfigOptions(
 ): AcpConfigOptionValue[] {
   if (!Array.isArray(options)) return []
   return options.flatMap((entry) => {
-    if (entry === null || typeof entry !== 'object') return []
+    if (!isRecord(entry)) return []
     return 'group' in entry
       ? Array.isArray(entry.options)
         ? entry.options
@@ -113,6 +113,34 @@ function isValidContextWindow(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0
 }
 
+function equalTier(
+  a: { id?: string; name: string } | undefined,
+  b: { id?: string; name: string } | undefined,
+): boolean {
+  return a?.id === b?.id && a?.name === b?.name
+}
+
+function equalEfforts(
+  a: readonly Effort[] | undefined,
+  b: readonly Effort[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  return a.every((value, index) => value === b[index])
+}
+
+function equalModels(
+  a: readonly CatalogModel[],
+  b: readonly CatalogModel[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  return a.every(
+    (model, index) =>
+      model.id === b[index]?.id && model.name === b[index]?.name,
+  )
+}
+
 /** Observed catalog with a disk cache. Starts empty until loaded or observed from ACP. */
 export class ModelCatalog {
   private models: CatalogModel[]
@@ -131,7 +159,7 @@ export class ModelCatalog {
   /** Fingerprint of the `agy` binary that produced the cached catalog. */
   private observedFingerprint: string | undefined
   /** Whether a live ACP session has reported the catalog in this process. */
-  observed = false
+  private observed = false
   private readonly cachePath: string
 
   /**
@@ -142,6 +170,11 @@ export class ModelCatalog {
     this.cachePath = cachePath
     this.currentFingerprint = binaryFingerprint
     this.models = this.load(binaryFingerprint) ?? []
+  }
+
+  /** Whether a live ACP session has reported the catalog in this process. */
+  isObserved(): boolean {
+    return this.observed
   }
 
   /** Whether disk-cached models match the current `agy` binary fingerprint. */
@@ -288,8 +321,7 @@ export class ModelCatalog {
   ): boolean {
     const nextTier = normalizeTier(tier)
     const tierChanged =
-      nextTier !== undefined &&
-      JSON.stringify(nextTier) !== JSON.stringify(this.tierInfo)
+      nextTier !== undefined && !equalTier(nextTier, this.tierInfo)
     if (tierChanged) this.tierInfo = nextTier
     if (available !== undefined && available.length > 0)
       this.available = available
@@ -299,7 +331,7 @@ export class ModelCatalog {
     }
     const modelOption = findConfigOption(options, 'model')
     const levelOption = findConfigOption(options, 'thought_level')
-    const beforeEfforts = JSON.stringify(this.efforts)
+    const beforeEfforts = this.efforts
     const levelEfforts = offeredEffortsFrom(levelOption) ?? []
     const modelEntries = flattenConfigOptions(modelOption?.options)
     const next =
@@ -310,7 +342,7 @@ export class ModelCatalog {
           }))
         : this.models
     this.observed = true
-    const changed = JSON.stringify(next) !== JSON.stringify(this.models)
+    const changed = !equalModels(next, this.models)
     if (changed) this.models = next
     const fingerprintChanged =
       modelEntries.length > 0 &&
@@ -341,7 +373,7 @@ export class ModelCatalog {
     const effortsChanged =
       prunedChanged ||
       derivedChanged ||
-      beforeEfforts !== JSON.stringify(this.efforts)
+      !equalEfforts(beforeEfforts, this.efforts)
     if (changed || effortsChanged || tierChanged || fingerprintChanged)
       this.save()
     return changed || effortsChanged
@@ -369,9 +401,7 @@ export class ModelCatalog {
           ? EFFORTS.filter((effort) => matched.has(effort))
           : []
       if (offered.length > 0) {
-        if (
-          JSON.stringify(this.byModel.get(model.id)) !== JSON.stringify(offered)
-        ) {
+        if (!equalEfforts(this.byModel.get(model.id), offered)) {
           this.byModel.set(model.id, offered)
           changed = true
         }
@@ -419,16 +449,8 @@ export class ModelCatalog {
   private load(expectedFingerprint?: string): CatalogModel[] | undefined {
     if (!existsSync(this.cachePath)) return undefined
     try {
-      const parsed = JSON.parse(readFileSync(this.cachePath, 'utf8')) as {
-        models?: CatalogModel[]
-        efforts?: string[]
-        byModel?: Record<string, string[]>
-        contextWindows?: Record<string, unknown>
-        tier?: AcpTierInfo
-        supportsImage?: unknown
-        binaryFingerprint?: unknown
-      } | null
-      if (parsed === null || typeof parsed !== 'object') return undefined
+      const parsed: unknown = JSON.parse(readFileSync(this.cachePath, 'utf8'))
+      if (!isRecord(parsed)) return undefined
       const storedFingerprint =
         typeof parsed.binaryFingerprint === 'string' &&
         parsed.binaryFingerprint.length > 0
@@ -438,30 +460,31 @@ export class ModelCatalog {
         expectedFingerprint === undefined ||
         storedFingerprint === expectedFingerprint
       this.observedFingerprint = storedFingerprint
-      this.tierInfo = normalizeTier(parsed.tier)
+      this.tierInfo = normalizeTier(
+        isRecord(parsed.tier) ? (parsed.tier as AcpTierInfo) : undefined,
+      )
       if (typeof parsed.supportsImage === 'boolean') {
         this.supportsImageInput = parsed.supportsImage
       }
       if (Array.isArray(parsed.efforts)) {
-        const efforts = parsed.efforts.filter((v): v is Effort =>
-          (EFFORTS as readonly string[]).includes(v),
+        const efforts = parsed.efforts.filter(
+          (v): v is Effort =>
+            typeof v === 'string' && (EFFORTS as readonly string[]).includes(v),
         )
         if (efforts.length > 0) this.efforts = efforts
       }
-      if (parsed.byModel !== null && typeof parsed.byModel === 'object') {
+      if (isRecord(parsed.byModel)) {
         for (const [id, values] of Object.entries(parsed.byModel)) {
           if (!Array.isArray(values)) continue
-          const efforts = values.filter((v): v is Effort =>
-            (EFFORTS as readonly string[]).includes(v),
+          const efforts = values.filter(
+            (v): v is Effort =>
+              typeof v === 'string' &&
+              (EFFORTS as readonly string[]).includes(v),
           )
           this.byModel.set(id, efforts)
         }
       }
-      if (
-        fingerprintMatches &&
-        parsed.contextWindows !== null &&
-        typeof parsed.contextWindows === 'object'
-      ) {
+      if (fingerprintMatches && isRecord(parsed.contextWindows)) {
         for (const [id, value] of Object.entries(parsed.contextWindows)) {
           if (id.length > 0 && isValidContextWindow(value))
             this.contextWindows.set(id, value)
@@ -469,7 +492,10 @@ export class ModelCatalog {
       }
       const models = Array.isArray(parsed.models)
         ? parsed.models.filter(
-            (m) => typeof m?.id === 'string' && typeof m?.name === 'string',
+            (m): m is CatalogModel =>
+              isRecord(m) &&
+              typeof m.id === 'string' &&
+              typeof m.name === 'string',
           )
         : []
       return models.length > 0 ? models : undefined

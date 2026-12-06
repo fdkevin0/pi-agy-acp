@@ -30,14 +30,14 @@ import {
 } from '../src/host.ts'
 import { JsonRpcClosedError, JsonRpcPeer, MAX_LINE_CHARS } from '../src/jsonrpc.ts'
 import {
-  atomicWriteFile,
   isDefaultPiAgyHome,
   prepareHome,
   resolveAgyBinary,
   syncOAuthToken,
 } from '../src/preflight.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
-import { defaults } from '../src/config.ts'
+import { DEFAULT_CONFIG } from '../src/config.ts'
+import { atomicWriteFile } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(here)
@@ -309,7 +309,7 @@ test('runtime warns instead of failing openSession when OAuth token sync fails',
 
   const warnings = []
   const runtime = new AntigravityRuntime({
-    config: { ...defaults, command: fakeAgy, home: defaultPiHome },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: defaultPiHome },
     spawnAcp: (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd),
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: {
