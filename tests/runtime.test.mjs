@@ -34,9 +34,9 @@ import {
   AcpTurn,
   classifyAgentRetryNotice,
   pumpStep,
-  structuredToolMeta,
   toTokenUsage,
-} from '../src/conversation.ts'
+} from '../src/turn.ts'
+import { structuredToolMeta } from '../src/permissions.ts'
 import { deferred, digest } from '../src/util.ts'
 import {
   bridgeSystemPrompt,
@@ -60,9 +60,7 @@ function attachTestSession(conv, proc, sessionId) {
     sessionId,
     process: proc,
     tenantKey: `tenant-${sessionId}`,
-    tenantSecret: `secret-${sessionId}`,
     configOptions: [],
-    advertisedTools: [],
     advertisedToolDigests: new Map(),
     knownTools: new Map(),
     reportedToolCalls: new Map(),
@@ -88,6 +86,7 @@ function makeRuntime(t, extra = {}) {
   const log = join(home, 'prompts.jsonl')
   const initLog = join(home, 'init.jsonl')
   const mcpLog = join(home, 'mcp.jsonl')
+  const rpcFrames = []
   const config = {
     provider: 'antigravity',
     displayName: 'Antigravity',
@@ -120,8 +119,13 @@ function makeRuntime(t, extra = {}) {
       child.stderr.on('data', (d) => {
         stderr += d
       })
+      const wireIn = new PassThrough()
+      wireIn.pipe(child.stdin)
+      createInterface({ input: wireIn }).on('line', (line) => {
+        rpcFrames.push(JSON.parse(line))
+      })
       return {
-        stdin: child.stdin,
+        stdin: wireIn,
         stdout: child.stdout,
         exited: new Promise((resolve) =>
           child.on('exit', (code, signal) => resolve({ code, signal })),
@@ -146,7 +150,7 @@ function makeRuntime(t, extra = {}) {
   const prompts = () => readJsonl(log)
   const inits = () => readJsonl(initLog)
   const mcps = () => readJsonl(mcpLog)
-  return { home, runtime, prompts, inits, mcps, adapter: runtime }
+  return { home, runtime, prompts, inits, mcps, rpcFrames, adapter: runtime }
 }
 
 test('warmup coalesces discovery, cleans its files, and skips a live catalog from either session path', async (t) => {
@@ -2956,7 +2960,7 @@ test('already-aborted follow-up settles only its own parked session', async (t) 
   assert.equal(finishOf(chunks).reason.kind, 'aborted')
   assert.equal(runtime.conversations.get('one').turn, undefined)
   assert.equal(runtime.conversations.get('two').turn, other)
-  runtime.settleSession('two')
+  runtime.settleConversation('two')
   assert.equal(runtime.status().activeTurns, 0)
 })
 
@@ -3040,7 +3044,7 @@ test('settling a session wakes a pending MCP await-result handler', async (t) =>
   const conv = runtime.conversations.get(request.sessionId)
   const waiter = runtime.callTool({ tenantKey: conv.session.tenantKey, name: 'pi_await_result',
     arguments: { call_id: callsOf(chunks)[0].id }, signal: new AbortController().signal })
-  runtime.settleSession(request.sessionId)
+  runtime.settleConversation(request.sessionId)
   assert.equal((await waiter).isError, true)
 })
 
@@ -3057,7 +3061,7 @@ test('late session callbacks and old signals cannot modify a replacement ACP ses
   const request = { model: 'gemini-4-argon', sessionId: 'same', tools: [bash],
     messages: [sys, user('u1', 'CALL bash {"command":"long"}')] }
   await collect(runtime.stream({ ...request, signal: oldSignal.signal }))
-  runtime.settleSession('same')
+  runtime.settleConversation('same')
   await collect(runtime.stream(request))
   const conv = runtime.conversations.get('same')
   const replacement = conv.turn
@@ -3099,7 +3103,7 @@ async function prepareToolContinuation(fixture) {
   const first = await collect(runtime.stream(request))
   const turn = runtime.conversations.get(request.sessionId).turn
   const [call] = [...turn.calls.values()].filter((e) => e.pending).map((e) => e.call)
-  turn.finished = true
+  turn.promptActive = false
   request.messages.push(assistantFrom('a1', first), tool('t1', call.id, 'done'))
 }
 
@@ -5305,7 +5309,7 @@ test('monotonic sleep-resilient sweep survives 2-hour sleep wake, evicts after c
   shortRt.sweep()
   assert.equal(shortRt.conversations.has('S-CUMULATIVE'), true)
   shortClock += 60_000
-  shortRt.sweep()
+  await shortRt.sweep()
   assert.equal(shortRt.conversations.has('S-CUMULATIVE'), false)
 })
 
@@ -5520,7 +5524,7 @@ test('mid-stream agy upgrade defers fingerprint sync so stale process observatio
   copyFileSync(fake, customFake)
   chmodSync(customFake, 0o755)
 
-  const { home, runtime, mcps } = makeRuntime(t, {
+  const { home, runtime, mcps, rpcFrames } = makeRuntime(t, {
     config: { command: customFake },
   })
   const parked = await collect(
@@ -5535,16 +5539,33 @@ test('mid-stream agy upgrade defers fingerprint sync so stale process observatio
   const savedV1 = JSON.parse(readFileSync(join(home, 'catalog.json'), 'utf8'))
   assert.equal(mcps().length, 1)
 
-  // Upgrade binary while BUSY-FP holds a live parked turn; forced warmup on stale proc must not stamp fp2.
+  // Upgrade binary while BUSY-FP holds a live parked turn; forced warmup on stale proc must not stamp fp2,
+  // and preflight metadata (status().binary/version) and session cwd (<home>/workspace) must stay intact.
+  const statusBefore = runtime.status()
+  assert.equal(statusBefore.binary, customFake)
+  assert.equal(typeof statusBefore.version, 'string')
+  const sessionNewBefore = rpcFrames.filter(
+    (m) => m.method === 'session/new',
+  ).length
   writeFileSync(customFake, `${readFileSync(customFake, 'utf8')}\n// upgraded\n`)
   chmodSync(customFake, 0o755)
   await runtime.warmup({ force: true })
+  const statusDuringBusy = runtime.status()
+  assert.equal(statusDuringBusy.binary, statusBefore.binary)
+  assert.equal(statusDuringBusy.version, statusBefore.version)
+  assert.deepEqual(
+    rpcFrames
+      .filter((m) => m.method === 'session/new')
+      .slice(sessionNewBefore)
+      .map((m) => m.params.cwd),
+    [join(home, 'workspace')],
+  )
   const duringBusy = JSON.parse(readFileSync(join(home, 'catalog.json'), 'utf8'))
   assert.equal(duringBusy.binaryFingerprint, savedV1.binaryFingerprint)
   assert.equal(mcps().length, 2)
 
   // Once the active turn settles and the runtime is idle, non-forced warmup detaches stale proc and probes fp2.
-  runtime.settleSession('BUSY-FP')
+  runtime.settleConversation('BUSY-FP')
   await runtime.warmup()
   const afterUpgrade = JSON.parse(readFileSync(join(home, 'catalog.json'), 'utf8'))
   assert.notEqual(afterUpgrade.binaryFingerprint, savedV1.binaryFingerprint)
@@ -5628,7 +5649,7 @@ test('sweep reaps an idle front after evicting its last session and after resetC
 
   // Third tick exceeds 150s TTL: evicts session and stops the idle front after closeSession settles.
   clock += 60_000
-  runtime.sweep()
+  await runtime.sweep()
   assert.equal(runtime.conversations.size, 0)
   await proc1Exited
   assert.equal(proc1.alive, false)
@@ -6257,4 +6278,379 @@ test('prelude failure or hidden SQLite error surfaces immediately and marks the 
   assert.equal(finishOf(okChunks).reason.kind, 'stop')
   assert.notEqual(conv.session.sessionId, firstSid)
   assert.equal(conv.needsRebuild, false)
+})
+
+test('stream arriving during idle sweep waits for session/close before sending session/resume', async (t) => {
+  let clock = 1_000
+  const closeEntered = deferred()
+  const closeGate = deferred()
+  const rpcOrder = []
+  const configOptions = [
+    {
+      id: 'model',
+      options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+    },
+    { id: 'thought_level', options: [{ value: 'high' }] },
+  ]
+  const availableModels = [{ modelId: 'gemini-4-argon-high' }]
+  const { runtime } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 150_000 },
+    host: {
+      monotonicNow: () => clock,
+      spawnAcp: () => {
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        const handlers = {
+          initialize: async () => ({
+            protocolVersion: 1,
+            agentInfo: { name: 'Fake ACP', version: '1.5.23' },
+            agentCapabilities: { promptCapabilities: { image: true } },
+          }),
+          'session/new': async () => {
+            rpcOrder.push('session/new')
+            return {
+              sessionId: 's-race',
+              configOptions,
+              models: { availableModels },
+            }
+          },
+          'session/set_config_option': async () => ({ configOptions }),
+          'session/prompt': async (params) => {
+            rpcOrder.push('session/prompt')
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: params.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'ok' },
+                  },
+                },
+              })}\n`,
+            )
+            return { stopReason: 'end_turn' }
+          },
+          'session/close': async () => {
+            rpcOrder.push('session/close:start')
+            closeEntered.resolve()
+            await closeGate.promise
+            rpcOrder.push('session/close:end')
+            return {}
+          },
+          'session/resume': async (params) => {
+            rpcOrder.push('session/resume')
+            return {
+              sessionId: params.sessionId,
+              configOptions,
+              models: { availableModels },
+            }
+          },
+        }
+        return {
+          stdout,
+          exited: exited.promise,
+          stderrTail: () => '',
+          terminate: () => exited.resolve({ code: 0, signal: null }),
+          stdin: new Writable({
+            write(data, _encoding, done) {
+              const req = JSON.parse(data)
+              void handlers[req.method](req.params).then((result) => {
+                stdout.write(
+                  `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result })}\n`,
+                )
+              })
+              done()
+            },
+          }),
+        }
+      },
+    },
+  })
+
+  const turn1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'RACE-CLOSE-RESUME',
+      messages: [sys, user('u1', 'first')],
+    }),
+  )
+  clock += 60_000
+  await runtime.sweep()
+  clock += 60_000
+  await runtime.sweep()
+  clock += 60_000
+  const sweeping = runtime.sweep()
+  await closeEntered.promise
+
+  const resuming = collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'RACE-CLOSE-RESUME',
+      messages: [
+        sys,
+        user('u1', 'first'),
+        assistantFrom('a1', turn1),
+        user('u2', 'second'),
+      ],
+    }),
+  )
+  await Promise.resolve()
+  assert.deepEqual(rpcOrder, [
+    'session/new',
+    'session/prompt',
+    'session/close:start',
+  ])
+
+  closeGate.resolve()
+  const [, turn2] = await Promise.all([sweeping, resuming])
+  assert.equal(finishOf(turn2).reason.kind, 'stop')
+  assert.deepEqual(rpcOrder, [
+    'session/new',
+    'session/prompt',
+    'session/close:start',
+    'session/close:end',
+    'session/resume',
+    'session/prompt',
+  ])
+})
+
+test('asynchronously failed parked turn immediately ends liveness for status, permissions, calls, park, and dropTurn', async (t) => {
+  const { runtime, rpcFrames } = makeRuntime(t)
+  const parked = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'ASYNC-FAIL-PARKED',
+      tools: [bash],
+      messages: [sys, user('u1', 'CALL bash {"command":"long"}')],
+    }),
+  )
+  assert.equal(finishOf(parked).reason.kind, 'tool-calls')
+  const conv = runtime.conversations.get('ASYNC-FAIL-PARKED')
+  const turn = conv.turn
+  assert.equal(turn.isActive, true)
+  assert.equal(runtime.status().activeTurns, 1)
+
+  turn.fail(new Error('upstream stream failed asynchronously'))
+  assert.equal(turn.isEnded, true)
+  assert.equal(turn.isActive, false)
+  assert.equal(turn.cancellation.signal.aborted, false)
+  assert.equal(runtime.status().activeTurns, 0)
+
+  const permOutcome = runtime.answerPermission(conv, {
+    sessionId: conv.session.sessionId,
+    toolCall: {
+      toolCallId: 'late-tc',
+      mcpServerName: 'pi',
+      mcpToolName: 'bash',
+    },
+    options: [
+      { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+    ],
+  })
+  assert.deepEqual(permOutcome, { outcome: 'selected', optionId: 'reject' })
+
+  const lateCall = await runtime.callTool({
+    tenantKey: conv.session.tenantKey,
+    name: 'bash',
+    arguments: { command: 'echo late' },
+    signal: new AbortController().signal,
+  })
+  assert.equal(lateCall.isError, true)
+  assert.match(lateCall.content[0].text, /No harness turn/)
+
+  const callsBeforePark = turn.calls.size
+  const eventsBeforePark = turn.events.size
+  const rejectedPark = turn.park('bash', { command: 'nope' })
+  assert.equal(turn.calls.size, callsBeforePark)
+  assert.equal(turn.events.size, eventsBeforePark)
+  assert.equal((await rejectedPark.result.promise).isError, true)
+
+  runtime.dropTurn(conv, 'cleanup after failure')
+  await Promise.resolve()
+  assert.deepEqual(
+    rpcFrames.filter((m) => m.method === 'session/cancel'),
+    [],
+  )
+  assert.equal(conv.turn, undefined)
+
+  // Normal completion uses complete() without aborting cancellation.
+  const okTurn = new AcpTurn('normal-complete')
+  okTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'hello' },
+  })
+  okTurn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } })
+  const okChunks = await collect(
+    pumpStep(
+      okTurn,
+      {
+        parkSettleMs: 0,
+        maxContinuations: 0,
+        continuePrompt: async () => ({ stopReason: 'end_turn' }),
+        cancel: () => {},
+      },
+      undefined,
+    ),
+  )
+  assert.equal(finishOf(okChunks).reason.kind, 'stop')
+  assert.equal(okTurn.isEnded, true)
+  assert.equal(okTurn.cancellation.signal.aborted, false)
+})
+
+test('openingPrompts avoids history starvation when remaining history budget <= 1024 bytes, and resumed sessions prelude-split oversized supplementalTools', async (t) => {
+  // Preamble + input leaves <= 1024 bytes of history budget -> move preamble into prelude.
+  const promptsStarved = openingPrompts(
+    [user('h1', 'important earlier context')],
+    [user('u1', 'latest question')],
+    {
+      system: 'S'.repeat(159_200),
+    },
+  )
+  assert.equal(promptsStarved.length, 2)
+  assert.match(promptsStarved[0][0].text, /<system_instructions>/)
+  const livePrompt = promptsStarved[1].map((b) => b.text).join('')
+  assert.match(
+    livePrompt,
+    /<pi_history>[\s\S]*important earlier context[\s\S]*<\/pi_history>/,
+  )
+  assert.match(livePrompt, /latest question/)
+
+  // Resumed session with oversized compacted supplementalTools splits tool instructions into prelude(s).
+  let clock = 1_000
+  const { runtime, prompts } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 150_000 },
+    host: { monotonicNow: () => clock },
+  })
+  const bigTools = Array.from({ length: 45 }, (_, i) => ({
+    name: `big_tool_${i}`,
+    description: `Detailed docs for tool ${i}\n${'D'.repeat(4_500)}`,
+    parameters: {
+      type: 'object',
+      properties: { arg: { type: 'string' } },
+    },
+  }))
+  const turn1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'RESUME-BIG-TOOLS',
+      tools: bigTools,
+      messages: [sys, user('u1', 'first turn')],
+    }),
+  )
+  const proc1 = runtime.process
+  const proc1Exited = new Promise((resolve) => proc1.onExit(resolve))
+  const beforeCount = prompts().length
+  clock += 60_000
+  await runtime.sweep()
+  clock += 60_000
+  await runtime.sweep()
+  clock += 60_000
+  await runtime.sweep()
+  await proc1Exited
+
+  const turn2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'RESUME-BIG-TOOLS',
+      tools: bigTools,
+      messages: [
+        sys,
+        user('u1', 'first turn'),
+        assistantFrom('a1', turn1),
+        user('u2', 'second turn after resume'),
+      ],
+    }),
+  )
+  assert.equal(finishOf(turn2).reason.kind, 'stop')
+  const resumePrompts = prompts().slice(beforeCount)
+  assert.ok(resumePrompts.length >= 2)
+  assert.ok(
+    resumePrompts.every((p) => Buffer.byteLength(p.text, 'utf8') <= 192_000),
+  )
+  assert.match(resumePrompts[0].text, /<harness_tool_instructions>/)
+  assert.equal(resumePrompts.at(-1).text, 'second turn after resume')
+})
+
+test('retry notice filter holds chunked API errors, avoids double-counting split footers, and strips leading notices before trailing text', async () => {
+  assert.equal(classifyAgentRetryNotice('⚠ API error '), 'hold')
+  assert.equal(classifyAgentRetryNotice('⚠ API error (attempt 1'), 'hold')
+  assert.equal(
+    classifyAgentRetryNotice('⚠ API error (attempt 1): EOF'),
+    'drop',
+  )
+  assert.equal(
+    classifyAgentRetryNotice(
+      'There was a problem communicating.\nRetries remaining: 2\nActual answer',
+    ),
+    'emit',
+  )
+
+  const pumpHost = {
+    parkSettleMs: 0,
+    maxContinuations: 0,
+    continuePrompt: async () => ({ stopReason: 'end_turn' }),
+    cancel: () => {},
+  }
+
+  // 1. Chunked ⚠ API error is held then dropped cleanly with count 1.
+  const apiTurn = new AcpTurn('chunked-api-err')
+  apiTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '⚠ API error ' },
+  })
+  apiTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '(attempt 1): request failed: EOF' },
+  })
+  apiTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Recovered answer' },
+  })
+  apiTurn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } })
+  const apiChunks = await collect(pumpStep(apiTurn, pumpHost, undefined))
+  assert.equal(textOf(apiChunks), 'Recovered answer')
+  assert.equal(apiTurn.retryNotices, 1)
+
+  // 2. Exact notice body + separate Retries remaining: N chunk counts once (no double count).
+  const splitFooterTurn = new AcpTurn('split-footer')
+  splitFooterTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: {
+      type: 'text',
+      text: 'Please keep your reasoning and response shorter.\n',
+    },
+  })
+  splitFooterTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Retries remaining: 2\n' },
+  })
+  splitFooterTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Short reply' },
+  })
+  splitFooterTurn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } })
+  const splitFooterChunks = await collect(
+    pumpStep(splitFooterTurn, pumpHost, undefined),
+  )
+  assert.equal(textOf(splitFooterChunks), 'Short reply')
+  assert.equal(splitFooterTurn.retryNotices, 1)
+
+  // 3. Leading retry notice + trailing real text in the same chunk strips only the notice.
+  const trailingTextTurn = new AcpTurn('trailing-text')
+  trailingTextTurn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: {
+      type: 'text',
+      text: 'There was a problem communicating with backend.\nRetries remaining: 2\nReal model answer',
+    },
+  })
+  trailingTextTurn.events.push({ kind: 'done', result: { stopReason: 'end_turn' } })
+  const trailingChunks = await collect(
+    pumpStep(trailingTextTurn, pumpHost, undefined),
+  )
+  assert.equal(textOf(trailingChunks), 'Real model answer')
+  assert.equal(trailingTextTurn.retryNotices, 1)
 })

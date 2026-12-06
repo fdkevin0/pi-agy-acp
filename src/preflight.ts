@@ -13,21 +13,24 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   statSync,
-  lstatSync,
-  readdirSync,
   type BigIntStats,
-  type Stats,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { readJson } from './config.ts'
 import { removeArtifacts } from './session-db.ts'
-import { atomicWriteFile } from './util.ts'
+import {
+  atomicWriteFile,
+  lstatBigIntOrMissing,
+  lstatOrMissing,
+} from './util.ts'
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'pi-bridge'
@@ -282,12 +285,7 @@ function ensureRealDirectory(
   root: string,
   segments: readonly string[],
 ): string {
-  let rootStat: Stats | undefined
-  try {
-    rootStat = lstatSync(root)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-  }
+  const rootStat = lstatOrMissing(root)
   if (rootStat === undefined) {
     mkdirSync(root, { recursive: true })
   } else if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
@@ -296,12 +294,7 @@ function ensureRealDirectory(
   let current = root
   for (const segment of segments) {
     current = join(current, segment)
-    let st: Stats | undefined
-    try {
-      st = lstatSync(current)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-    }
+    const st = lstatOrMissing(current)
     if (st === undefined) {
       mkdirSync(current)
     } else if (st.isSymbolicLink() || !st.isDirectory()) {
@@ -331,12 +324,7 @@ export function syncOAuthToken(
   if (!isDefaultPiAgyHome(home, userHome)) return
   const appData = join(home, 'agy')
   const dst = join(appData, 'antigravity-oauth-token')
-  let appStat: Stats | undefined
-  try {
-    appStat = lstatSync(appData)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-  }
+  const appStat = lstatOrMissing(appData)
   if (
     appStat !== undefined &&
     (appStat.isSymbolicLink() || !appStat.isDirectory())
@@ -345,12 +333,7 @@ export function syncOAuthToken(
       `Refusing to sync OAuth token into symlink or non-directory path: ${appData}`,
     )
   }
-  let dstStat: BigIntStats | undefined
-  try {
-    dstStat = lstatSync(dst, { bigint: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-  }
+  const dstStat = lstatBigIntOrMissing(dst)
   if (
     dstStat !== undefined &&
     (dstStat.isSymbolicLink() || !dstStat.isFile())
@@ -494,7 +477,7 @@ export function prepareHome(
     syncOAuthToken(home, userHome, env)
   } catch (error) {
     onWarn?.(
-      `OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
+      `preflight: OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
     )
   }
   const settingsPath = join(appData, 'settings.json')
@@ -529,21 +512,7 @@ export async function readVersion(
 }
 
 function writeIfChanged(path: string, content: string): void {
-  let existing: Stats | undefined
-  try {
-    existing = lstatSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-  }
-  if (existing !== undefined) {
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new Error(
-        `Refusing to write to symlink or non-regular file: ${path}`,
-      )
-    }
-    if (readFileSync(path, 'utf8') === content) return
-  }
-  atomicWriteFile(path, content)
+  atomicWriteFile(path, content, { ifChanged: true })
 }
 
 function isExecutableFile(path: string, platform: NodeJS.Platform): boolean {

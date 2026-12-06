@@ -4,16 +4,15 @@
  * @module pi-agy-acp/session-db
  */
 
-import {
-  lstatSync,
-  realpathSync,
-  rmSync,
-  type BigIntStats,
-  type Stats,
-} from 'node:fs'
-import { isAbsolute, join, relative } from 'node:path'
+import { realpathSync, rmSync, type BigIntStats } from 'node:fs'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { LlmErrorCode } from './protocol.ts'
+import {
+  isPathContained,
+  lstatBigIntOrMissing,
+  lstatOrMissing,
+} from './util.ts'
 
 const EMPTY_BYTES = new Uint8Array(0)
 const MAX_VARINT_SHIFT = 63n
@@ -40,6 +39,9 @@ export interface SessionCursors {
 /** Classified failure hidden inside a session's `steps` table after `end_turn` or `refusal`. */
 export type HiddenTurnErrorKind =
   | 'quota'
+  | 'auth'
+  | 'permission_denied'
+  | 'context_window'
   | 'invalid_thinking_signature'
   | 'rate_limit'
   | 'transient_not_found'
@@ -51,6 +53,8 @@ export interface HiddenTurnError {
   code: Extract<
     LlmErrorCode,
     | 'QUOTA'
+    | 'AUTH'
+    | 'CONTEXT_WINDOW_EXCEEDED'
     | 'PROVIDER_ERROR'
     | 'RATE_LIMIT'
     | 'SERVER'
@@ -58,7 +62,7 @@ export interface HiddenTurnError {
     | 'INVALID_REQUEST'
   >
   message: string
-  dirtySession?: boolean
+  needsRebuild?: boolean
   resetTimestamp?: string
   retryAfterSeconds?: number
 }
@@ -94,7 +98,8 @@ function isValidSessionId(sessionId: string): boolean {
 
 function isRealDirectory(path: string): boolean {
   try {
-    return lstatSync(path).isDirectory()
+    const st = lstatOrMissing(path)
+    return st !== undefined && !st.isSymbolicLink() && st.isDirectory()
   } catch {
     return false
   }
@@ -263,28 +268,6 @@ export function extractContextWindowMetadata(
   )
 }
 
-function lstatOrMissing(path: string): Stats | 'missing' | 'invalid' {
-  try {
-    return lstatSync(path)
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
-      ? 'missing'
-      : 'invalid'
-  }
-}
-
-function lstatBigIntOrMissing(
-  path: string,
-): BigIntStats | 'missing' | 'invalid' {
-  try {
-    return lstatSync(path, { bigint: true })
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
-      ? 'missing'
-      : 'invalid'
-  }
-}
-
 /**
  * Validate a session's SQLite database path and sidecar files (`-wal`, `-shm`, `-journal`),
  * rejecting symlinks, non-regular files, and escapes outside `home`, and returning a
@@ -295,62 +278,45 @@ export function resolveSessionDbPath(
   sessionId: string,
 ): ResolvedSessionDb {
   if (!isValidSessionId(sessionId)) return { kind: 'invalid' }
-  const appData = join(home, 'agy')
-  const appStat = lstatOrMissing(appData)
-  if (appStat === 'missing') return { kind: 'missing' }
-  if (
-    appStat === 'invalid' ||
-    appStat.isSymbolicLink() ||
-    !appStat.isDirectory()
-  )
-    return { kind: 'invalid' }
-
-  const convDir = join(appData, 'conversations')
-  const convStat = lstatOrMissing(convDir)
-  if (convStat === 'missing') return { kind: 'missing' }
-  if (
-    convStat === 'invalid' ||
-    convStat.isSymbolicLink() ||
-    !convStat.isDirectory()
-  )
-    return { kind: 'invalid' }
-
-  let realHome: string
-  let realConvDir: string
   try {
-    realHome = realpathSync(home)
-    realConvDir = realpathSync(convDir)
+    const appData = join(home, 'agy')
+    const appStat = lstatOrMissing(appData)
+    if (appStat === undefined) return { kind: 'missing' }
+    if (appStat.isSymbolicLink() || !appStat.isDirectory())
+      return { kind: 'invalid' }
+
+    const convDir = join(appData, 'conversations')
+    const convStat = lstatOrMissing(convDir)
+    if (convStat === undefined) return { kind: 'missing' }
+    if (convStat.isSymbolicLink() || !convStat.isDirectory())
+      return { kind: 'invalid' }
+
+    if (!isPathContained(realpathSync(home), realpathSync(convDir)))
+      return { kind: 'invalid' }
+
+    const dbPath = join(convDir, `${sessionId}.db`)
+    const dbStat = lstatBigIntOrMissing(dbPath)
+    if (dbStat === undefined) return { kind: 'missing' }
+    if (dbStat.isSymbolicLink() || !dbStat.isFile()) return { kind: 'invalid' }
+
+    let walStat: BigIntStats | undefined
+    let journalStat: BigIntStats | undefined
+    // Reject symlinked or non-regular SQLite sidecar files before opening.
+    for (const suffix of ['-wal', '-shm', '-journal'] as const) {
+      const sidecarStat = lstatBigIntOrMissing(`${dbPath}${suffix}`)
+      if (sidecarStat === undefined) continue
+      if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
+        return { kind: 'invalid' }
+      }
+      if (suffix === '-wal') walStat = sidecarStat
+      else if (suffix === '-journal') journalStat = sidecarStat
+    }
+
+    const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
+    return { kind: 'ok', dbPath, stamp }
   } catch {
     return { kind: 'invalid' }
   }
-  const rel = relative(realHome, realConvDir)
-  if (rel.startsWith('..') || isAbsolute(rel)) return { kind: 'invalid' }
-
-  const dbPath = join(convDir, `${sessionId}.db`)
-  const dbStat = lstatBigIntOrMissing(dbPath)
-  if (dbStat === 'missing') return { kind: 'missing' }
-  if (dbStat === 'invalid' || dbStat.isSymbolicLink() || !dbStat.isFile())
-    return { kind: 'invalid' }
-
-  let walStat: BigIntStats | undefined
-  let journalStat: BigIntStats | undefined
-  // Reject symlinked or non-regular SQLite sidecar files before opening.
-  for (const suffix of ['-wal', '-shm', '-journal'] as const) {
-    const sidecarStat = lstatBigIntOrMissing(`${dbPath}${suffix}`)
-    if (sidecarStat === 'missing') continue
-    if (
-      sidecarStat === 'invalid' ||
-      sidecarStat.isSymbolicLink() ||
-      !sidecarStat.isFile()
-    ) {
-      return { kind: 'invalid' }
-    }
-    if (suffix === '-wal') walStat = sidecarStat
-    else if (suffix === '-journal') journalStat = sidecarStat
-  }
-
-  const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
-  return { kind: 'ok', dbPath, stamp }
 }
 
 const DURATION_FULL_RE =
@@ -398,13 +364,21 @@ function extractPayloadField(
   return undefined
 }
 
+/** Auth failure phrases shared with runtime error classification. */
+export const AUTH_RE =
+  /authentication required|not logged in|\bunauthenticated\b|sign in|\b(?:http|status|code)\s*[:=]?\s*401\b|\(code\s+401\)|"code"\s*:\s*401/i
+/** Permission-denied phrases shared with runtime error classification. */
+export const PERMISSION_DENIED_RE =
+  /\b(?:http|status|code)\s*[:=]?\s*403\b|\(code\s+403\)|"code"\s*:\s*403|\bpermission_denied\b|\bforbidden\b/i
 /** Context-window overflow phrases shared with runtime error classification. */
 export const CONTEXT_WINDOW_RE =
   /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i
+const TIMEOUT_GUARD_RE = /\b(?:timeout|timed out|deadline)\b/i
 const HARD_QUOTA_RE =
-  /\bquota_exhausted\b|quota|prepaid\s+balance|spend\s+cap|insufficient\s+(?:funds|credits?|balance)|billing\s+(?:limit|exhausted|disabled|required)/i
-const SOFT_QUOTA_RE = /\bexceeded your\b|\blimit reached\b/i
-const RATE_LIMIT_PHRASE_RE = /\brate[\s-]+limit\b/i
+  /\bquota_exhausted\b|prepaid\s+balance|spend\s+cap|insufficient\s+(?:funds|credits?|balance)|billing\s+(?:limit|exhausted|disabled|required)/i
+const SOFT_QUOTA_RE = /quota|\bexceeded your\b|\blimit reached\b/i
+const RATE_LIMIT_PHRASE_RE =
+  /\brate[\s_-]+limit\b|\btoo many requests\b|\b(?:requests?|tokens?)\s+per\s+(?:minute|second)\b|\b(?:rpm|tpm|qpm|qps)\b/i
 
 /**
  * Whether an error payload or message explicitly indicates quota/billing
@@ -418,12 +392,24 @@ export function isExplicitQuotaError(text: string): boolean {
 
 const INVALID_THINKING_SIG_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
-const RATE_LIMIT_RE =
-  /(?:HTTP\s+429|\(code\s+429\)|"code"\s*:\s*429|\bRESOURCE_EXHAUSTED\b|\brate[\s-]+limit\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
+/** Rate-limit and overload phrases shared with runtime error classification. */
+export const RATE_LIMIT_RE =
+  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b|\brate[\s_-]+limit\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
+const RATE_LIMIT_429_RE =
+  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b)/i
+const OVERLOAD_RE = /\b(?:overloaded|capacity)\b/i
 const NOT_FOUND_RE =
   /(?:HTTP\s+404|\(code\s+404\)|"code"\s*:\s*404|\bNOT_FOUND\b)/
-const INVALID_ARGUMENT_RE =
-  /(?:HTTP\s+400|\(code\s+400\)|"code"\s*:\s*400|\bINVALID_ARGUMENT\b|Unable to process input image)/i
+/** Invalid-argument phrases shared with runtime error classification. */
+export const INVALID_ARGUMENT_RE =
+  /(?:\b(?:http|status|code)\s*[:=]?\s*400\b|\(code\s+400\)|"code"\s*:\s*400|\binvalid_argument\b|\binvalid\s+(?:image|request|argument)\b|unable to process input image)/i
+
+function extractErrorDetail(payload: string): string | undefined {
+  const field = extractPayloadField(payload, 'message')
+  const raw = (field ?? payload).replace(/\s+/g, ' ').trim()
+  if (raw.length === 0) return undefined
+  return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw
+}
 
 /**
  * Classify a terminal `steps` error payload (`step_type = 17`) into a structured
@@ -459,13 +445,34 @@ export function classifyStepErrorPayload(
     }
   }
 
+  if (AUTH_RE.test(payload)) {
+    return {
+      kind: 'auth',
+      code: 'AUTH',
+      message:
+        'Antigravity requires sign-in: run `agy` once in a terminal or `agy acp --login` for headless/SSH setups (401 UNAUTHENTICATED)',
+    }
+  }
+
   if (INVALID_THINKING_SIG_RE.test(payload)) {
     return {
       kind: 'invalid_thinking_signature',
       code: 'PROVIDER_ERROR',
-      dirtySession: true,
+      needsRebuild: true,
       message:
         'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
+    }
+  }
+
+  if (!TIMEOUT_GUARD_RE.test(payload) && CONTEXT_WINDOW_RE.test(payload)) {
+    const detail = extractErrorDetail(payload)
+    return {
+      kind: 'context_window',
+      code: 'CONTEXT_WINDOW_EXCEEDED',
+      message:
+        detail !== undefined
+          ? `Antigravity context window exceeded: ${detail}`
+          : 'Antigravity context window exceeded',
     }
   }
 
@@ -479,11 +486,28 @@ export function classifyStepErrorPayload(
       rawDelay !== undefined && retryAfterSeconds !== undefined
         ? ` (retry in ${rawDelay})`
         : ''
+    const baseMessage = RATE_LIMIT_429_RE.test(payload)
+      ? 'Antigravity rate limit exceeded (429 RESOURCE_EXHAUSTED)'
+      : OVERLOAD_RE.test(payload)
+        ? 'Antigravity model is temporarily overloaded or at capacity'
+        : 'Antigravity rate limit exceeded'
     return {
       kind: 'rate_limit',
       code: 'RATE_LIMIT',
-      message: `Antigravity rate limit exceeded (429 RESOURCE_EXHAUSTED)${suffix}`,
+      message: `${baseMessage}${suffix}`,
       ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    }
+  }
+
+  if (PERMISSION_DENIED_RE.test(payload)) {
+    const detail = extractErrorDetail(payload)
+    return {
+      kind: 'permission_denied',
+      code: 'SERVER',
+      message:
+        detail !== undefined
+          ? `Antigravity permission denied (403 PERMISSION_DENIED): ${detail}`
+          : 'Antigravity permission denied (403 PERMISSION_DENIED)',
     }
   }
 

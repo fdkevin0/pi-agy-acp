@@ -35,17 +35,12 @@ import {
 } from './catalog.ts'
 import { asEffort, DEFAULT_CONFIG, type Config, type Effort } from './config.ts'
 import {
-  AcpTurn,
-  pumpStep,
-  type ReportedToolCall,
-  structuredToolMeta,
-  recordReportedToolCall,
-  isEmptyInput,
-} from './conversation.ts'
-import {
   bridgeSystemPrompt,
   inputPrompt,
+  instructionPreludes,
   openingPrompts,
+  PRELUDE_CHUNK_BYTES,
+  promptTextBytes,
   renderSessionInstructions,
   renderTranscript,
   splitSystem,
@@ -69,6 +64,12 @@ import {
   type BridgeToolResult,
 } from './mcp-bridge.ts'
 import {
+  isEmptyInput,
+  recordReportedToolCall,
+  structuredToolMeta,
+  type ReportedToolCall,
+} from './permissions.ts'
+import {
   assertSupportedAgyVersion,
   binaryFingerprint,
   BRIDGE_AGENT,
@@ -83,8 +84,12 @@ import {
   type PreflightResult,
 } from './preflight.ts'
 import {
+  AUTH_RE,
   CONTEXT_WINDOW_RE,
+  INVALID_ARGUMENT_RE,
   isExplicitQuotaError,
+  PERMISSION_DENIED_RE,
+  RATE_LIMIT_RE,
   readSessionCursors,
   readSessionTurnData,
   removeSessionArtifacts,
@@ -96,6 +101,7 @@ import {
   type AccountInfo,
   type QuotaSnapshot,
 } from './quota.ts'
+import { AcpTurn, pumpStep } from './turn.ts'
 import { abortable, digest, isRecord, KeyedMutex } from './util.ts'
 import { VERSION } from './version.ts'
 
@@ -156,10 +162,7 @@ interface LiveSession {
   readonly sessionId: string
   readonly process: AcpProcess
   readonly tenantKey: string
-  /** Per-tenant bearer credential presented by the agent on the MCP bridge. */
-  readonly tenantSecret: string
   configOptions: AcpConfigOption[]
-  readonly advertisedTools: readonly BridgeTool[]
   readonly advertisedToolDigests: ReadonlyMap<string, string>
   readonly knownTools: Map<string, string>
   /** Tool calls the agent reported via `session/update` — the only trusted permission source. */
@@ -231,13 +234,13 @@ export class AntigravityRuntime {
   private readonly capacityMutex = new KeyedMutex()
   private sweeper: ReturnType<typeof setInterval> | undefined
   private readonly monotonicNow: () => number
-  private lastSweepAt: number
+  private lastSweepAtMs: number
   /** In-flight `stream()` calls acquiring or using the front process; guards idle teardown. */
   private activeStreams = 0
   /** Monotonic milliseconds the front process has been completely idle. */
   private processIdleMs = 0
   private emailCache:
-    | { fingerprint: string; email: string | undefined; at: number }
+    | { fingerprint: string; email: string | undefined; atMs: number }
     | undefined
   private lastTurn: RuntimeStatus['lastTurn']
   private lifecycle: 'active' | 'disposing' | 'disposed' = 'active'
@@ -249,7 +252,7 @@ export class AntigravityRuntime {
   constructor(host: RuntimeHost) {
     this.host = host
     this.monotonicNow = host.monotonicNow ?? (() => performance.now())
-    this.lastSweepAt = this.monotonicNow()
+    this.lastSweepAtMs = this.monotonicNow()
     this.home = host.config.home.length > 0 ? host.config.home : defaultHome()
     this.catalog = new ModelCatalog(
       join(this.home, 'catalog.json'),
@@ -292,32 +295,26 @@ export class AntigravityRuntime {
   private reconcileBinaryFingerprint(binary?: string): void {
     const fp = this.currentBinaryFingerprint(binary)
     if (fp === undefined) return
-    if (
-      this.preflight !== undefined &&
-      this.preflightFingerprint !== undefined &&
-      this.preflightFingerprint !== fp
-    ) {
-      this.preflight = undefined
-      this.preflightFingerprint = undefined
-      this.clearResumableSessions()
-    }
-    if (
-      this.process?.alive &&
-      this.processFingerprint !== undefined &&
-      this.processFingerprint !== fp
-    ) {
+    const processStale =
+      this.process?.alive === true &&
+      ((this.processFingerprint !== undefined &&
+        this.processFingerprint !== fp) ||
+        (this.preflightFingerprint !== undefined &&
+          this.preflightFingerprint !== fp))
+    if (processStale) {
       const canRestart =
         this.starting === undefined &&
         this.warmupPromise === undefined &&
         this.activeStreams === 0 &&
         [...this.conversations.values()].every((c) => this.isIdle(c))
       if (!canRestart) {
-        // Defer catalog fingerprint sync while the old binary's process is still active,
-        // so live observations from the stale process cannot stamp the new fingerprint.
+        // Defer preflight, resumable, and catalog invalidation while the old
+        // binary's process stays active, so status(), cwd, and live observations
+        // stay consistent until the process can restart cleanly.
         return
       }
       // Restart an idle ACP process after an on-disk `agy` upgrade so discovery probes the new binary.
-      const stale = this.process
+      const stale = this.process as AcpProcess
       const staleSessions = [...this.conversations.values()]
         .filter((conv) => conv.session?.process === stale)
         .map((conv) => ({ conv, sessionId: conv.session!.sessionId }))
@@ -329,6 +326,15 @@ export class AntigravityRuntime {
         this.clearSession(conv)
         conv.needsRebuild = true
       }
+    }
+    if (
+      this.preflight !== undefined &&
+      this.preflightFingerprint !== undefined &&
+      this.preflightFingerprint !== fp
+    ) {
+      this.preflight = undefined
+      this.preflightFingerprint = undefined
+      this.clearResumableSessions()
     }
     if (this.catalog.syncBinaryFingerprint(fp)) {
       this.host.onModelsChanged()
@@ -404,7 +410,7 @@ export class AntigravityRuntime {
         },
       )
       if (hiddenError !== undefined) {
-        if (hiddenError.dirtySession) conv.needsRebuild = true
+        if (hiddenError.needsRebuild) conv.needsRebuild = true
         throw new LlmError(hiddenError.message, hiddenError.code)
       }
       return result
@@ -479,7 +485,7 @@ export class AntigravityRuntime {
         (c) => c.session !== undefined,
       ).length,
       activeTurns: [...this.conversations.values()].filter(
-        (c) => c.turn !== undefined && !c.turn.finished,
+        (c) => c.turn !== undefined && c.turn.isActive,
       ).length,
       ...(this.lastTurn !== undefined ? { lastTurn: this.lastTurn } : {}),
     }
@@ -495,12 +501,12 @@ export class AntigravityRuntime {
     if (
       this.emailCache !== undefined &&
       this.emailCache.fingerprint === fingerprint &&
-      now - this.emailCache.at < EMAIL_CACHE_TTL_MS
+      now - this.emailCache.atMs < EMAIL_CACHE_TTL_MS
     ) {
       email = this.emailCache.email
     } else {
       email = readLoggedEmail(paths)
-      this.emailCache = { fingerprint, email, at: now }
+      this.emailCache = { fingerprint, email, atMs: now }
     }
     const tier = this.catalog.tier()
     if (!email && !tier) return undefined
@@ -543,8 +549,8 @@ export class AntigravityRuntime {
     this.assertActive()
     this.processIdleMs = 0
     if (this.sweeper === undefined) {
-      this.lastSweepAt = this.monotonicNow()
-      this.sweeper = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS)
+      this.lastSweepAtMs = this.monotonicNow()
+      this.sweeper = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS)
       this.sweeper.unref?.()
     }
     if (this.starting === undefined && this.process?.alive === true)
@@ -635,6 +641,7 @@ export class AntigravityRuntime {
           throw error
         }
         try {
+          this.dropResumableSession(conv.key)
           if (
             this.lifecycle !== 'active' ||
             this.shutdown.signal.aborted ||
@@ -705,7 +712,8 @@ export class AntigravityRuntime {
    */
   async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted === true) {
-      if (options.sessionId !== undefined) this.settleSession(options.sessionId)
+      if (options.sessionId !== undefined)
+        this.settleConversation(options.sessionId)
       yield {
         type: 'finish',
         reason: {
@@ -789,9 +797,8 @@ export class AntigravityRuntime {
           this.dropTurn(conv, 'Superseded by a newer request.')
         }
 
-        let plan = this.plan(conv, split.system, split.messages)
+        let plan: PromptPlan | undefined
         let supplementalTools: readonly BridgeTool[] = []
-        let resumed = false
         if (conv.session === undefined) {
           const resumable = this.resumableSessions.get(conv.key)
           if (resumable !== undefined) {
@@ -814,12 +821,12 @@ export class AntigravityRuntime {
               if (resumedTools !== undefined) {
                 supplementalTools = resumedTools
                 plan = { rebuild: false, history: [], input: resumeInput }
-                resumed = true
               }
             }
           }
         }
-        if (!resumed) {
+        if (plan === undefined) {
+          plan = this.plan(conv, split.system, split.messages)
           if (plan.rebuild) await this.resetSession(conv)
           this.assertOwner(proc, conv)
           if (conv.session === undefined) {
@@ -849,17 +856,26 @@ export class AntigravityRuntime {
           preludes = prompts.slice(0, -1)
         } else {
           blocks = inputPrompt(plan.input)
+          const toolDelta = consumeToolDelta(session, tools)
+          if (toolDelta.length > 0)
+            blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
           if (supplementalTools.length > 0) {
             const toolInstructions = renderSessionInstructions(
               '',
               supplementalTools,
             )
-            if (toolInstructions.length > 0)
-              blocks.unshift({ type: 'text', text: toolInstructions })
+            if (toolInstructions.length > 0) {
+              if (
+                Buffer.byteLength(toolInstructions, 'utf8') +
+                  promptTextBytes(blocks) >
+                PRELUDE_CHUNK_BYTES
+              ) {
+                preludes = instructionPreludes(toolInstructions)
+              } else {
+                blocks.unshift({ type: 'text', text: toolInstructions })
+              }
+            }
           }
-          const toolDelta = consumeToolDelta(session, tools)
-          if (toolDelta.length > 0)
-            blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
         }
         for (const prelude of preludes) {
           if (options.signal?.aborted) break
@@ -887,7 +903,10 @@ export class AntigravityRuntime {
         // A new turn starts with an empty reported-identity space: ids from past
         // turns must never back a fresh permission request.
         session.reportedToolCalls.clear()
-        const turn = conv.turn = new AcpTurn(randomBytes(6).toString('hex'))
+        const turn = (conv.turn = new AcpTurn(
+          randomBytes(6).toString('hex'),
+          this.monotonicNow,
+        ))
         this.startPrompt(conv, turn, proc, blocks)
         yield* this.pump(conv, turn, proc, options, effort)
       } finally {
@@ -908,10 +927,9 @@ export class AntigravityRuntime {
 
   /**
    * Acquire one conversation under the capacity gate. When every slot is busy,
-   * the oldest idle (non-opening) session is evicted first; if the cap is still
-   * reached, the request is rejected immediately instead of queueing, because a
-   * waiting subagent and its parent share the same provider route and would
-   * deadlock.
+   * the oldest idle session is evicted first; if the cap is still reached, the
+   * request is rejected immediately instead of queueing, because a waiting
+   * subagent and its parent share the same provider route and would deadlock.
    */
   private async acquireConversation(key: string): Promise<Conversation> {
     this.assertActive()
@@ -1010,7 +1028,8 @@ export class AntigravityRuntime {
         log: (message) => this.host.log.warn(message),
       })
       this.process = proc
-      this.processFingerprint = binaryFingerprint(preflight.binary)
+      this.processFingerprint =
+        this.preflightFingerprint ?? binaryFingerprint(preflight.binary)
       const started = proc
       proc.onExit((error) => this.onProcessExit(started, error))
       const init = await proc.start(120_000)
@@ -1093,7 +1112,7 @@ export class AntigravityRuntime {
     if (current && this.lifecycle === 'active') {
       this.state = 'error'
       this.lastError = error.message
-      this.host.log.warn(error.message)
+      this.host.log.warn(`runtime: ${error.message}`)
     }
     for (const conv of this.conversations.values()) {
       if (conv.session?.process !== proc) continue
@@ -1126,7 +1145,7 @@ export class AntigravityRuntime {
     } catch (error) {
       if (error instanceof JsonRpcRemoteError && this.owns(proc, conv)) {
         this.host.log.warn(
-          `session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
+          `runtime: session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
         )
         this.clearSession(conv)
         removeSessionArtifacts(this.home, resumable.sessionId)
@@ -1147,7 +1166,7 @@ export class AntigravityRuntime {
       syncOAuthToken(this.home)
     } catch (error) {
       this.host.log.warn(
-        `OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
+        `runtime: OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
     this.clearSession(conv)
@@ -1202,7 +1221,7 @@ export class AntigravityRuntime {
         }
         if (recordReportedToolCall(session, update) === 'conflict') {
           this.host.log.warn(
-            `agent reported conflicting identity for tool call ${String(update.toolCallId)}`,
+            `runtime: agent reported conflicting identity for tool call ${String(update.toolCallId)}`,
           )
         }
         conv.turn?.onUpdate(update)
@@ -1250,9 +1269,7 @@ export class AntigravityRuntime {
         sessionId: result.sessionId,
         process: proc,
         tenantKey,
-        tenantSecret,
         configOptions: result.configOptions ?? [],
-        advertisedTools: compacted,
         advertisedToolDigests,
         knownTools: new Map(advertisedToolDigests),
         reportedToolCalls: new Map(),
@@ -1328,14 +1345,14 @@ export class AntigravityRuntime {
     }
     const reject = (reason: string): AcpPermissionOutcome => {
       this.host.log.warn(
-        `refused permission request (${reason}): ${request.toolCall?.title || request.toolCall?.name || 'unknown'}`,
+        `runtime: refused permission request (${reason}): ${request.toolCall?.title || request.toolCall?.name || 'unknown'}`,
       )
       return pick('reject_once') ?? { outcome: 'cancelled' }
     }
     const session = conv.session
     if (session === undefined || request.sessionId !== session.sessionId)
       return reject('session mismatch')
-    if (conv.turn === undefined || conv.turn.finished)
+    if (conv.turn === undefined || !conv.turn.isActive)
       return reject('no live turn')
     const toolCallId = request.toolCall?.toolCallId
     if (typeof toolCallId !== 'string' || toolCallId.length === 0)
@@ -1448,12 +1465,7 @@ export class AntigravityRuntime {
     session.model = model
     const levelOption = findConfigOption(session.configOptions, 'thought_level')
     const offeredEfforts = offeredEffortsFrom(levelOption)
-    const targetEffort =
-      offeredEfforts !== undefined && offeredEfforts.length > 0
-        ? offeredEfforts.includes(effort)
-          ? effort
-          : nearestEffort(effort, offeredEfforts)
-        : effort
+    const targetEffort = clampEffortToOptions(session.configOptions, effort)
     // Fixed-variant families (GPT-OSS) and single-variant orchestrators reject
     // thought_level writes, so only selectable families with offered levels write it.
     if (
@@ -1637,38 +1649,81 @@ export class AntigravityRuntime {
     }
   }
 
-  private async evictIdleSession(conv: Conversation): Promise<void> {
-    const session = conv.session
-    if (session !== undefined) {
-      this.harvestSessionTurnData(
-        conv,
-        session.sessionId,
-        session.model,
-        session.metaFloorIdx,
-        { ifChangedSince: session.lastDbStamp },
-      )
+  private async evictIdleSession(
+    conv: Conversation,
+    ttl: number,
+  ): Promise<void> {
+    let release: () => void
+    try {
+      release = await this.mutex.acquire(conv.key, this.shutdown.signal)
+    } catch (error) {
+      if (this.lifecycle !== 'active' || this.shutdown.signal.aborted) return
+      throw error
     }
-    const canPark =
-      session !== undefined &&
-      conv.systemHash !== undefined &&
-      !conv.needsRebuild &&
-      conv.knownIds !== undefined &&
-      !conv.key.startsWith('anon-')
-    if (!canPark) {
-      await this.resetSession(conv)
-      return
+    try {
+      if (
+        this.lifecycle !== 'active' ||
+        this.shutdown.signal.aborted ||
+        this.conversations.get(conv.key) !== conv ||
+        !this.isIdle(conv) ||
+        conv.idleMs <= ttl
+      ) {
+        return
+      }
+      conv.inUse = true
+      try {
+        const session = conv.session
+        if (session !== undefined) {
+          this.harvestSessionTurnData(
+            conv,
+            session.sessionId,
+            session.model,
+            session.metaFloorIdx,
+            { ifChangedSince: session.lastDbStamp },
+          )
+        }
+        const canPark =
+          session !== undefined &&
+          conv.systemHash !== undefined &&
+          !conv.needsRebuild &&
+          conv.knownIds !== undefined &&
+          !conv.key.startsWith('anon-')
+        if (!canPark) {
+          await this.resetSession(conv)
+          if (this.conversations.get(conv.key) === conv)
+            this.conversations.delete(conv.key)
+          return
+        }
+        const { sessionId, process: proc } = session
+        const resumable: ResumableSession = {
+          sessionId,
+          systemHash: conv.systemHash as string,
+          knownIds: [...(conv.knownIds as string[])],
+          issuedIds: new Set(conv.issuedIds),
+        }
+        this.clearSession(conv)
+        conv.knownIds = undefined
+        conv.needsRebuild = false
+        try {
+          await proc.closeSession(sessionId)
+        } catch (error) {
+          removeSessionArtifacts(this.home, sessionId)
+          throw error
+        } finally {
+          if (this.conversations.get(conv.key) === conv)
+            this.conversations.delete(conv.key)
+        }
+        if (this.lifecycle === 'active' && !this.shutdown.signal.aborted) {
+          this.parkResumableSession(conv.key, resumable)
+        } else {
+          removeSessionArtifacts(this.home, sessionId)
+        }
+      } finally {
+        conv.inUse = false
+      }
+    } finally {
+      release()
     }
-    const { sessionId, process: proc } = session
-    this.parkResumableSession(conv.key, {
-      sessionId,
-      systemHash: conv.systemHash as string,
-      knownIds: [...(conv.knownIds as string[])],
-      issuedIds: new Set(conv.issuedIds),
-    })
-    this.clearSession(conv)
-    conv.knownIds = undefined
-    conv.needsRebuild = false
-    await proc.closeSession(sessionId)
   }
 
   private async resetSession(conv: Conversation): Promise<void> {
@@ -1724,7 +1779,7 @@ export class AntigravityRuntime {
     try {
       const result = await this.runPromptSegment(
         conv,
-        new AcpTurn(`prelude-${randomBytes(4).toString('hex')}`),
+        new AcpTurn(`prelude-${randomBytes(4).toString('hex')}`, this.monotonicNow),
         proc,
         sessionId,
         session.model,
@@ -1814,7 +1869,7 @@ export class AntigravityRuntime {
         steps: turn.toolSteps + turn.continuations + 1,
         usage: turn.usage,
         outcome,
-        durationMs: Math.max(0, performance.now() - turn.startedAt),
+        durationMs: Math.max(0, this.monotonicNow() - turn.startedAtMs),
         retryNotices: turn.retryNotices,
         at: new Date().toISOString(),
       }
@@ -1892,7 +1947,7 @@ export class AntigravityRuntime {
           if (!drained || finishKind === 'aborted' || finishKind === 'error')
             this.dropTurn(conv, 'The harness ended this request.')
           else {
-            turn.abandon('The turn completed.')
+            turn.complete()
             conv.session?.reportedToolCalls.clear()
             conv.turn = undefined
           }
@@ -1957,9 +2012,12 @@ export class AntigravityRuntime {
         delivery.pending.map((call) => results.get(call.id) as RequestMessage),
       )
       // The old turn is over: its reported identities do not carry into the continuation.
-      turn.abandon('The agent ended the tool-waiting prompt.')
+      turn.complete('The agent ended the tool-waiting prompt.')
       session.reportedToolCalls.clear()
-      const next = conv.turn = new AcpTurn(randomBytes(6).toString('hex'))
+      const next = (conv.turn = new AcpTurn(
+        randomBytes(6).toString('hex'),
+        this.monotonicNow,
+      ))
       this.startPrompt(conv, next, proc, [
         {
           type: 'text',
@@ -1993,7 +2051,7 @@ export class AntigravityRuntime {
   }
 
   /** Release residual work for the Pi run that owns this conversation. */
-  settleSession(conversationKey: string): void {
+  settleConversation(conversationKey: string): void {
     const conv = this.conversations.get(conversationKey)
     if (conv !== undefined) this.dropTurn(conv, 'The owning Pi run settled.')
   }
@@ -2001,7 +2059,7 @@ export class AntigravityRuntime {
   private dropTurn(conv: Conversation, reason: string): void {
     const turn = conv.turn
     if (turn === undefined) return
-    if (!turn.finished && conv.session !== undefined)
+    if (turn.isActive && conv.session !== undefined)
       conv.session.process.cancel(conv.session.sessionId)
     conv.turn = undefined
     turn.abandon(reason)
@@ -2059,7 +2117,7 @@ export class AntigravityRuntime {
     )
       return toolError('Tenant session mismatch.')
     const turn = conv.turn
-    if (turn === undefined || turn.finished)
+    if (turn === undefined || !turn.isActive)
       return toolError('No harness turn is waiting for this tool call.')
     const relayAfterMs =
       this.host.relayAfterMs ??
@@ -2145,11 +2203,11 @@ export class AntigravityRuntime {
     await this.bridge.close()
   }
 
-  private sweep(): void {
+  private sweep(): Promise<void> {
     const ttl = this.host.config.idleSessionTtlMs
     const now = this.monotonicNow()
-    const delta = Math.max(0, now - this.lastSweepAt)
-    this.lastSweepAt = now
+    const delta = Math.max(0, now - this.lastSweepAtMs)
+    this.lastSweepAtMs = now
     const slice = Math.min(delta, SWEEP_INTERVAL_MS * 2)
     let allIdle =
       this.activeStreams === 0 &&
@@ -2164,30 +2222,28 @@ export class AntigravityRuntime {
       conv.idleMs += slice
       if (conv.idleMs > ttl) {
         evictions.push(
-          this.evictIdleSession(conv).catch((error: unknown) => {
+          this.evictIdleSession(conv, ttl).catch((error: unknown) => {
             this.host.log.warn(
-              `session sweep cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
+              `runtime: session sweep cleanup failed: ${error instanceof Error ? error.message : String(error)}`,
             )
           }),
         )
-        this.conversations.delete(conv.key)
       }
     }
+    const settled =
+      evictions.length === 0
+        ? Promise.resolve()
+        : Promise.allSettled(evictions).then(() => undefined)
     if (!allIdle || this.process?.alive !== true) {
       this.processIdleMs = 0
-      return
+      return settled
     }
     this.processIdleMs += slice
-    if (this.processIdleMs > ttl && !this.hasLiveConversations()) {
+    if (this.processIdleMs > ttl) {
       const proc = this.process
-      if (evictions.length === 0) {
-        void this.stopIdleProcess(proc)
-      } else {
-        void Promise.allSettled(evictions).then(() =>
-          this.stopIdleProcess(proc),
-        )
-      }
+      return settled.then(() => this.stopIdleProcess(proc))
     }
+    return settled
   }
 }
 
@@ -2247,11 +2303,7 @@ export function mapError(error: unknown): Error {
       'TRANSPORT',
       { cause: error },
     )
-  if (
-    /authentication required|not logged in|unauthenticated|sign in/i.test(
-      message,
-    )
-  ) {
+  if (AUTH_RE.test(message)) {
     return new LlmError(
       `Antigravity requires sign-in: run \`agy\` once in a terminal or \`agy acp --login\` for headless/SSH setups (${message})`,
       'AUTH',
@@ -2264,18 +2316,12 @@ export function mapError(error: unknown): Error {
     return new LlmError(message, 'CONTEXT_WINDOW_EXCEEDED', { cause: error })
   if (isExplicitQuotaError(message))
     return new LlmError(message, 'QUOTA', { cause: error })
-  if (
-    /resource.?exhausted|rate.?limit|429|too many requests|overloaded|capacity/i.test(
-      message,
-    )
-  )
+  if (RATE_LIMIT_RE.test(message))
     return new LlmError(message, 'RATE_LIMIT', { cause: error })
-  if (
-    /\binvalid_argument\b|unable to process input image|http\s+400|\(code\s+400\)|invalid\s+(?:image|request|argument)/i.test(
-      message,
-    )
-  )
+  if (INVALID_ARGUMENT_RE.test(message))
     return new LlmError(message, 'INVALID_REQUEST', { cause: error })
+  if (PERMISSION_DENIED_RE.test(message))
+    return new LlmError(`Antigravity: ${message}`, 'SERVER', { cause: error })
   if (error instanceof JsonRpcRemoteError)
     return new LlmError(`Antigravity: ${message}`, 'SERVER', { cause: error })
   return new LlmError(message, 'TRANSPORT', { cause: error })

@@ -11,12 +11,14 @@ import {
   constants as fsConstants,
   lstatSync,
   openSync,
+  readFileSync,
   renameSync,
   unlinkSync,
   writeFileSync,
+  type BigIntStats,
   type Stats,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 
 /** Whether `value` is a non-null, non-array object. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -171,6 +173,32 @@ export function digest(value: unknown): string {
     .slice(0, 24)
 }
 
+/** Whether `target` is strictly contained inside `root`. */
+export function isPathContained(root: string, target: string): boolean {
+  const rel = relative(root, target)
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/** `lstatSync` returning `undefined` for `ENOENT` and rethrowing other errors. */
+export function lstatOrMissing(path: string): Stats | undefined {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+/** BigInt `lstatSync` returning `undefined` for `ENOENT` and rethrowing other errors. */
+export function lstatBigIntOrMissing(path: string): BigIntStats | undefined {
+  try {
+    return lstatSync(path, { bigint: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
 /**
  * Atomically write a regular file in the target directory while rejecting
  * symlinked or non-regular destination paths.
@@ -178,21 +206,22 @@ export function digest(value: unknown): string {
 export function atomicWriteFile(
   path: string,
   content: string | Uint8Array,
-  options?: { mode?: number },
+  options?: { mode?: number; ifChanged?: boolean },
 ): void {
-  let existing: Stats | undefined
-  try {
-    existing = lstatSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
-  }
-  if (
-    existing !== undefined &&
-    (existing.isSymbolicLink() || !existing.isFile())
-  ) {
-    throw new Error(
-      `Refusing to write to symlink or non-regular file: ${path}`,
-    )
+  const existing = lstatOrMissing(path)
+  if (existing !== undefined) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(
+        `Refusing to write to symlink or non-regular file: ${path}`,
+      )
+    }
+    if (options?.ifChanged === true) {
+      if (typeof content === 'string') {
+        if (readFileSync(path, 'utf8') === content) return
+      } else if (Buffer.compare(readFileSync(path), content) === 0) {
+        return
+      }
+    }
   }
   const tmpPath = join(
     dirname(path),

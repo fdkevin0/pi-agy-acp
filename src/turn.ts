@@ -1,6 +1,6 @@
 /**
- * Per-conversation ACP session state and the turn pump that maps one ACP
- * prompt turn onto Pi model steps.
+ * Per-turn ACP prompt state, retry-notice filtering, token-usage normalization,
+ * and the turn pump that maps one ACP prompt turn onto Pi model steps.
  *
  * An ACP prompt turn can span many model calls: the agent calls a Pi tool
  * through the MCP bridge, the call parks, and the pump ends the current Pi
@@ -8,30 +8,32 @@
  * and opens the next step with the result, which resolves the parked call and
  * resumes the same ACP turn. Parked calls that outlive the agent's MCP
  * deadline are relayed through the `pi_await_result` tool.
- * @module pi-agy-acp/conversation
+ * @module pi-agy-acp/turn
  */
 
 import { LlmError } from './protocol.ts'
 import type { ContentBlock, StreamChunk, TokenUsage } from './protocol.ts'
-import type {
-  AcpPromptResult,
-  AcpSessionUpdate,
-  AcpPermissionRequest,
-  AcpToolCallMeta,
-} from './acp-process.ts'
+import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import {
   AGENT_TOOL_PREFIX,
   AWAIT_TOOL_NAME,
-  MCP_SERVER_NAME,
   type BridgeCallRequest,
   type BridgeToolResult,
 } from './mcp-bridge.ts'
-import { AsyncQueue, deferred, isRecord, type Deferred } from './util.ts'
+import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 /** Agent-side transport retry notice streamed as message text, e.g. `⚠ API error (attempt 1): …`. */
 const TRANSPORT_RETRY_NOTICE_RE = /^\s*⚠\s*API error \(attempt \d+\)/
+const TRANSPORT_RETRY_PREFIX = 'api error (attempt '
+const TRANSPORT_RETRY_DIGITS_HOLD_RE = /^api error \(attempt \d+$/
 /** Cap on held characters while waiting for `Retries remaining: <N>` after a generic retry prefix. */
 const MAX_PROBLEM_NOTICE_CHARS = 512
+
+const RETRIES_REMAINING_PREFIX = 'retries remaining:'
+const RETRIES_FOOTER_RE = /\bretries remaining:\s*(\d*)\s*$/i
+const RETRIES_MID_TEXT_RE = /\bretries remaining:\s*\d+\s+\S/i
+const LEADING_RETRY_NOTICE_RE =
+  /^([\s\S]*?\bretries remaining:\s*[1-9]\d*[ \t]*(?:\r?\n)+)([\s\S]+)$/i
 
 /** Prefix-matched retry notices that require a trailing positive `Retries remaining: <N>`. */
 const RETRY_PREFIX_NOTICES = [
@@ -82,6 +84,31 @@ function noticeText(raw: string): string {
     .toLowerCase()
 }
 
+function parseRetriesFooter(
+  text: string,
+): { kind: 'incomplete' | 'zero' | 'positive'; start: number } | undefined {
+  const match = RETRIES_FOOTER_RE.exec(text)
+  if (match === null) return undefined
+  const digits = match[1] ?? ''
+  if (digits.length === 0) return { kind: 'incomplete', start: match.index }
+  return {
+    kind: Number(digits) === 0 ? 'zero' : 'positive',
+    start: match.index,
+  }
+}
+
+function splitLeadingRetryNotice(
+  raw: string,
+): { notice: string; rest: string } | undefined {
+  const match = LEADING_RETRY_NOTICE_RE.exec(raw)
+  if (match === null) return undefined
+  const notice = match[1] as string
+  const rest = match[2] as string
+  return classifyAgentRetryNotice(notice) === 'drop'
+    ? { notice, rest }
+    : undefined
+}
+
 /**
  * Classify text against agy's internal transport, retry, and output-cap notices.
  * `drop` is only an internal notice, `hold` is still a prefix of one, `emit` is model text.
@@ -92,42 +119,49 @@ export function classifyAgentRetryNotice(
   if (TRANSPORT_RETRY_NOTICE_RE.test(raw)) return 'drop'
   const text = noticeText(raw)
   if (text.length === 0) return raw.includes('⚠') ? 'hold' : 'emit'
+  if (
+    /^\s*⚠/.test(raw) &&
+    (TRANSPORT_RETRY_PREFIX.startsWith(text) ||
+      TRANSPORT_RETRY_DIGITS_HOLD_RE.test(text))
+  ) {
+    return 'hold'
+  }
+  const footer = parseRetriesFooter(text)
   // Terminal exhaustion (`Retries remaining: 0`) must surface immediately instead of being dropped or held.
-  if (/\bretries remaining:\s*0+$/i.test(text)) return 'emit'
+  if (footer?.kind === 'zero') return 'emit'
   for (const notice of RETRY_PREFIX_NOTICES) {
     if (notice.pattern.test(text)) {
-      if (/\bretries remaining:\s*[1-9]\d*$/.test(text)) return 'drop'
+      if (footer?.kind === 'positive') return 'drop'
+      if (RETRIES_MID_TEXT_RE.test(text)) return 'emit'
       return text.length <= MAX_PROBLEM_NOTICE_CHARS ? 'hold' : 'emit'
     }
     if (notice.prefix.startsWith(text) && text.startsWith(notice.minHoldPrefix))
       return 'hold'
   }
-  const stripped = text.replace(/\s*retries remaining:\s*\d*\s*$/i, '').trim()
-  const retry = text.slice(stripped.length).trim()
-  if (retry.length > 0 && !/^retries remaining:\s*\d*$/i.test(retry))
-    return 'emit'
+  const stripped =
+    footer !== undefined ? text.slice(0, footer.start).trim() : text
   if (stripped.length === 0) {
-    if (/^retries remaining:\s*[1-9]\d*$/i.test(text)) return 'drop'
-    return /^retries remaining:\s*$/i.test(text) ? 'hold' : 'emit'
+    if (footer?.kind === 'positive') return 'drop'
+    return footer?.kind === 'incomplete' ? 'hold' : 'emit'
   }
   const normalized = stripped.replace(/\./g, '').replace(/\s+/g, ' ').trim()
   for (const notice of EXACT_RETRY_NOTICES) {
     const candidate = notice.stripPeriods ? normalized : stripped
     if (candidate === notice.text) {
-      if (retry.length === 0 || /^retries remaining:\s*[1-9]\d*$/i.test(retry))
-        return 'drop'
-      return /^retries remaining:\s*$/i.test(retry) ? 'hold' : 'emit'
+      if (footer === undefined || footer.kind === 'positive') return 'drop'
+      return footer.kind === 'incomplete' ? 'hold' : 'emit'
     }
   }
   for (const notice of EXACT_RETRY_NOTICES) {
     const candidate = notice.stripPeriods ? normalized : stripped
     if (
+      footer === undefined &&
       notice.text.startsWith(candidate) &&
       candidate.startsWith(notice.minHoldPrefix)
     )
       return 'hold'
   }
-  if ('retries remaining:'.startsWith(text) && text.startsWith('retries'))
+  if (RETRIES_REMAINING_PREFIX.startsWith(text) && text.startsWith('retries'))
     return 'hold'
   return 'emit'
 }
@@ -164,13 +198,17 @@ export interface ToolCallEntry {
   relay: { state: RelayState; resolved: boolean } | undefined
 }
 
+type TurnTerminal =
+  | { kind: 'completed' | 'cancelled' }
+  | { kind: 'failed'; error: Error }
+
 /** One running ACP prompt turn. */
 export class AcpTurn {
   readonly cancellation = new AbortController()
-  /** First interruption wins; prompt completion is committed only after the step drains. */
-  private terminal: { kind: 'cancelled' } | { kind: 'failed'; error: Error } | undefined
+  /** Single authoritative terminal state; first transition wins. */
+  private terminal: TurnTerminal | undefined
   releaseSignal: (() => void) | undefined
-  readonly startedAt = performance.now()
+  readonly startedAtMs: number
   readonly events = new AsyncQueue<TurnEvent>()
   /** Calls the agent issued during this turn together with their pending, delivery, and relay state. */
   readonly calls = new Map<string, ToolCallEntry>()
@@ -180,8 +218,6 @@ export class AcpTurn {
   segmentToolSteps = 0
   /** Long-decode continuations sent in this turn. */
   continuations = 0
-  /** The agent ended the prompt. */
-  finished = false
   /** True while an ACP `session/prompt` RPC for this turn has not yet settled. */
   private promptActive = false
   /** Settles after the current prompt's result or error has been queued. */
@@ -198,7 +234,8 @@ export class AcpTurn {
   /** Tool deltas and steering text deferred until an active MCP call returns a real result. */
   private readonly pendingSuffix: string[] = []
   /** Bounded output buffered while one or more calls are relayed. */
-  private relayBuffer: Array<Extract<TurnEvent, { kind: 'text' | 'thought' }>> = []
+  private relayBuffer: Array<Extract<TurnEvent, { kind: 'text' | 'thought' }>> =
+    []
   private relayBufferChars = 0
   /** The turn produced visible text or a tool call. */
   produced = false
@@ -206,12 +243,18 @@ export class AcpTurn {
   retryNotices = 0
   /** Message text that may still be the start of agy's output-cap notice. */
   private noticeHold = ''
+  /** Whether a footerless retry notice was just dropped and a trailing `Retries remaining: N` belongs to it. */
+  private awaitingRetryFooter = false
   private nextCall = 0
   private readonly turnTag: string
 
-  /** @param turnTag - unique per-turn hex tag used in synthesized call ids (`agy_<turnTag>_<n>`). */
-  constructor(turnTag: string) {
+  /**
+   * @param turnTag - unique per-turn hex tag used in synthesized call ids (`agy_<turnTag>_<n>`).
+   * @param now - monotonic clock in milliseconds; defaults to `performance.now()`.
+   */
+  constructor(turnTag: string, now: () => number = () => performance.now()) {
     this.turnTag = turnTag
+    this.startedAtMs = now()
   }
 
   /** Number of tool calls handed to Pi whose results have not arrived yet. */
@@ -234,9 +277,19 @@ export class AcpTurn {
     if (entry !== undefined) entry.pending = true
   }
 
+  /** Whether the turn has reached any terminal state (completed, cancelled, or failed). */
+  get isEnded(): boolean {
+    return this.terminal !== undefined
+  }
+
+  /** Whether the turn is still live and eligible for updates, permissions, and tool calls. */
+  get isActive(): boolean {
+    return this.terminal === undefined
+  }
+
   /** Authoritative liveness of the underlying ACP `session/prompt` RPC. */
   get isPromptActive(): boolean {
-    return this.promptActive && !this.finished && this.terminal === undefined
+    return this.promptActive && this.terminal === undefined
   }
 
   /**
@@ -269,21 +322,39 @@ export class AcpTurn {
     )
   }
 
+  private endedCallReason(): string {
+    return this.terminal?.kind === 'failed'
+      ? this.terminal.error.message
+      : 'No harness turn is waiting for this tool call.'
+  }
+
   /**
    * Register one agent tool call.
+   * Refuses without queuing when the turn has already ended.
    * @param name - Pi tool name.
    * @param args - parsed arguments.
    * @returns the parked call.
    */
   park(name: string, args: Record<string, unknown>): ParkedCall {
+    const id = `agy_${this.turnTag}_${++this.nextCall}`
+    const argumentsJson = JSON.stringify(args)
+    if (this.isEnded) {
+      const result = deferred<BridgeToolResult>()
+      result.resolve({
+        content: [{ type: 'text', text: this.endedCallReason() }],
+        isError: true,
+      })
+      return { id, name, argumentsJson, result }
+    }
+    this.awaitingRetryFooter = false
     // A new tool call means the agent moved on instead of only waiting on relayed call(s):
     // flush buffered thought/text in chronological order before queueing the new call so
     // subsequent steps stream live instead of accumulating in relayBuffer.
     this.releaseRelayWait()
     const call: ParkedCall = {
-      id: `agy_${this.turnTag}_${++this.nextCall}`,
+      id,
       name,
-      argumentsJson: JSON.stringify(args),
+      argumentsJson,
       result: deferred<BridgeToolResult>(),
     }
     this.calls.set(call.id, {
@@ -304,6 +375,12 @@ export class AcpTurn {
     signal: AbortSignal,
     commit?: BridgeCallRequest['commit'],
   ): Promise<BridgeToolResult> {
+    if (this.isEnded) {
+      return Promise.resolve({
+        content: [{ type: 'text', text: this.endedCallReason() }],
+        isError: true,
+      })
+    }
     const call = this.park(name, args)
     return this.awaitCall(
       this.calls.get(call.id) as ToolCallEntry,
@@ -320,6 +397,12 @@ export class AcpTurn {
     signal: AbortSignal,
     commit?: BridgeCallRequest['commit'],
   ): Promise<BridgeToolResult> | undefined {
+    if (this.isEnded) {
+      return Promise.resolve({
+        content: [{ type: 'text', text: this.endedCallReason() }],
+        isError: true,
+      })
+    }
     const entry = this.calls.get(callId)
     if (entry === undefined) return undefined
     if (entry.delivery === 'delivered') {
@@ -573,7 +656,9 @@ export class AcpTurn {
     const remaining = MAX_RELAY_BUFFER_CHARS - this.relayBufferChars
     if (remaining <= 0) return
     const text =
-      event.text.length <= remaining ? event.text : event.text.slice(0, remaining)
+      event.text.length <= remaining
+        ? event.text
+        : event.text.slice(0, remaining)
     this.relayBufferChars += text.length
     const tail = this.relayBuffer[this.relayBuffer.length - 1]
     if (tail !== undefined && tail.kind === event.kind) {
@@ -588,6 +673,7 @@ export class AcpTurn {
    * @param update - the agent notification.
    */
   onUpdate(update: AcpSessionUpdate): void {
+    if (this.isEnded) return
     if (
       update.sessionUpdate === 'usage_update' &&
       typeof update.used === 'number' &&
@@ -606,8 +692,26 @@ export class AcpTurn {
     if (update.sessionUpdate === 'agent_thought_chunk') {
       const held = this.recoverNoticeHold()
       if (held.length > 0) this.emitOrBuffer({ kind: 'text', text: held })
-      if (text.length > 0) this.emitOrBuffer({ kind: 'thought', text })
+      if (text.length > 0) {
+        this.awaitingRetryFooter = false
+        this.emitOrBuffer({ kind: 'thought', text })
+      }
     }
+  }
+
+  private recordDroppedNotice(raw: string): void {
+    const text = noticeText(raw)
+    const footer = parseRetriesFooter(text)
+    const stripped =
+      footer !== undefined ? text.slice(0, footer.start).trim() : text
+    if (stripped.length === 0 && footer?.kind === 'positive') {
+      if (!this.awaitingRetryFooter) this.retryNotices++
+      this.awaitingRetryFooter = false
+      return
+    }
+    this.retryNotices++
+    this.awaitingRetryFooter =
+      !TRANSPORT_RETRY_NOTICE_RE.test(raw) && footer === undefined
   }
 
   /**
@@ -615,18 +719,28 @@ export class AcpTurn {
    * @param text - one streamed message chunk.
    */
   private consumeMessage(text: string): void {
-    const combined = this.noticeHold + text
-    const kind = classifyAgentRetryNotice(combined)
-    if (kind === 'hold') {
-      this.noticeHold = combined
-      return
-    }
+    let remaining = this.noticeHold + text
     this.noticeHold = ''
-    if (kind === 'drop') {
-      this.retryNotices++
+    while (remaining.length > 0) {
+      const kind = classifyAgentRetryNotice(remaining)
+      if (kind === 'hold') {
+        this.noticeHold = remaining
+        return
+      }
+      if (kind === 'drop') {
+        this.recordDroppedNotice(remaining)
+        return
+      }
+      const split = splitLeadingRetryNotice(remaining)
+      if (split !== undefined) {
+        this.recordDroppedNotice(split.notice)
+        remaining = split.rest
+        continue
+      }
+      this.awaitingRetryFooter = false
+      this.emitOrBuffer({ kind: 'text', text: remaining })
       return
     }
-    this.emitOrBuffer({ kind: 'text', text: combined })
   }
 
   /**
@@ -639,10 +753,18 @@ export class AcpTurn {
     const held = this.noticeHold
     this.noticeHold = ''
     if (classifyAgentRetryNotice(held) === 'drop') {
-      this.retryNotices++
+      this.recordDroppedNotice(held)
       return ''
     }
+    this.awaitingRetryFooter = false
     return held
+  }
+
+  /** Finalize a normally completed turn without setting cancelled or aborting `cancellation`. */
+  complete(reason = 'The turn completed.'): void {
+    this.terminal ??= { kind: 'completed' }
+    this.clearRelay()
+    this.settleCalls(reason)
   }
 
   /**
@@ -665,16 +787,20 @@ export class AcpTurn {
   }
 
   /** Guard both async-generator boundaries before emission, accounting, or drain. */
-  guard(chunk: StreamChunk | undefined, signal?: AbortSignal): StreamChunk | undefined {
+  guard(
+    chunk: StreamChunk | undefined,
+    signal?: AbortSignal,
+  ): StreamChunk | undefined {
     if (signal?.aborted) this.abandon('The harness cancelled this request.')
     if (this.terminal?.kind === 'failed') throw this.terminal.error
-    if (this.terminal?.kind === 'cancelled') return {
-      type: 'finish',
-      reason: {
-        kind: 'aborted',
-        failure: { message: 'Request aborted', code: 'ABORTED' },
-      },
-    }
+    if (this.terminal?.kind === 'cancelled')
+      return {
+        type: 'finish',
+        reason: {
+          kind: 'aborted',
+          failure: { message: 'Request aborted', code: 'ABORTED' },
+        },
+      }
     return chunk
   }
 
@@ -917,7 +1043,8 @@ async function* stepChunks(
 ): AsyncGenerator<StreamChunk> {
   let index = 0
   let open:
-    { index: number; type: 'text' | 'reasoning'; text: string } | undefined
+    | { index: number; type: 'text' | 'reasoning'; text: string }
+    | undefined
   const close = function* (): Generator<StreamChunk> {
     if (open === undefined) return
     const block: ContentBlock =
@@ -1029,7 +1156,6 @@ async function* stepChunks(
             `${prefix}[Antigravity ended the turn without retrieving the result of long-running tool call(s) ${relayOutcome.ids.join(', ')}; this reply may not reflect that result.]`,
           )
         }
-        turn.finished = true
         yield* close()
         const segmentCalls =
           event.result.usage !== undefined
@@ -1053,6 +1179,7 @@ async function* stepChunks(
             'EMPTY_RESPONSE',
           )
         }
+        turn.complete()
         switch (stop) {
           case 'end_turn':
             yield { type: 'finish', reason: { kind: 'stop' } }
@@ -1099,7 +1226,6 @@ async function* stepChunks(
         }
       }
       case 'error':
-        turn.finished = true
         turn.fail(event.error)
         turn.guard(undefined, signal)
         return
@@ -1121,155 +1247,4 @@ function relayNotice(call: ParkedCall): BridgeToolResult {
       },
     ],
   }
-}
-
-/** Structured MCP metadata the agent reported for one tool call. */
-export interface ReportedToolCall {
-  kind?: string
-  serverName?: string
-  toolName?: string
-  /** Set when later updates contradicted an already established field. */
-  conflict?: boolean
-}
-
-/** Read a non-empty string field. */
-function nonEmpty(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
-/**
- * Resolve one explicit metadata field across candidate aliases, flagging when
- * any two non-empty candidates disagree.
- */
-function reconcileCandidates(values: readonly unknown[]): {
-  value?: string
-  conflict: boolean
-} {
-  let value: string | undefined
-  let conflict = false
-  for (const raw of values) {
-    const candidate = nonEmpty(raw)
-    if (candidate === undefined) continue
-    if (value === undefined) value = candidate
-    else if (value !== candidate) conflict = true
-  }
-  return { ...(value !== undefined ? { value } : {}), conflict }
-}
-
-/**
- * Extract tool identity `(serverName, toolName)` from `session/update`
- * (`recordReportedToolCall`) or `session/request_permission` (`answerPermission`).
- * Reads top-level `mcpServerName`/`mcpToolName` or `_meta`, and reconciles flat
- * `name` (`mcp_<server>_<tool>`). Non-Pi flat names map to a `non-pi:<name>`
- * server sentinel, and contradictions across explicit fields or `name` set
- * `conflict: true`. Returns `{}` only when no identity fields are present.
- * `title` and `rawInput` are deliberately not consulted.
- */
-export function structuredToolMeta(
-  toolCall: AcpPermissionRequest['toolCall'],
-): {
-  serverName?: string
-  toolName?: string
-  conflict?: boolean
-} {
-  const meta: AcpToolCallMeta | undefined = toolCall?._meta
-  const server = reconcileCandidates([
-    toolCall?.mcpServerName,
-    meta?.mcpServerName,
-    meta?.serverName,
-    meta?.server,
-  ])
-  const tool = reconcileCandidates([
-    toolCall?.mcpToolName,
-    meta?.mcpToolName,
-    meta?.toolName,
-    meta?.tool,
-  ])
-  const explicitServer = server.value
-  const explicitTool = tool.value
-  const flat = nonEmpty(toolCall?.name)
-  if (flat === undefined) {
-    const conflict = server.conflict || tool.conflict
-    return {
-      ...(explicitServer !== undefined ? { serverName: explicitServer } : {}),
-      ...(explicitTool !== undefined ? { toolName: explicitTool } : {}),
-      ...(conflict ? { conflict: true } : {}),
-    }
-  }
-  const candidateServer = explicitServer ?? MCP_SERVER_NAME
-  const prefix = `mcp_${candidateServer}_`
-  const hasPrefixedTool =
-    flat.startsWith(prefix) && flat.length > prefix.length
-  const flatServer = hasPrefixedTool ? candidateServer : `non-pi:${flat}`
-  const flatTool = hasPrefixedTool ? flat.slice(prefix.length) : flat
-  const hasExplicit = explicitServer !== undefined || explicitTool !== undefined
-  const conflict =
-    server.conflict ||
-    tool.conflict ||
-    (hasExplicit &&
-      (!hasPrefixedTool ||
-        (explicitTool !== undefined && explicitTool !== flatTool)))
-  return {
-    serverName: explicitServer ?? flatServer,
-    toolName: explicitTool ?? flatTool,
-    ...(conflict ? { conflict: true } : {}),
-  }
-}
-
-/**
- * Record the structured metadata of one agent-reported tool-call update.
- * The first report establishes the identity; later updates merge only the
- * fields actually present, so a status-only `tool_call_update` never wipes an
- * established `server`/`tool`/`kind`. A later field that contradicts the
- * established identity keeps the original value and marks the record
- * anomalous — the permission gate refuses every further request for that call.
- * @returns 'created' | 'merged' | 'conflict', or undefined for ignored updates.
- */
-export function recordReportedToolCall(
-  conv: { reportedToolCalls: Map<string, ReportedToolCall> },
-  update: AcpSessionUpdate,
-): 'created' | 'merged' | 'conflict' | undefined {
-  if (
-    update.sessionUpdate !== 'tool_call' &&
-    update.sessionUpdate !== 'tool_call_update'
-  )
-    return
-  if (typeof update.toolCallId !== 'string' || update.toolCallId.length === 0)
-    return
-  const {
-    serverName,
-    toolName,
-    conflict: metaConflict,
-  } = structuredToolMeta(update)
-  const kind = typeof update.kind === 'string' ? update.kind : undefined
-  const existing = conv.reportedToolCalls.get(update.toolCallId)
-  const merged: ReportedToolCall = existing === undefined ? {} : { ...existing }
-  let conflict = metaConflict === true
-  if (kind !== undefined) {
-    if (merged.kind !== undefined && merged.kind !== kind) conflict = true
-    else merged.kind = kind
-  }
-  if (serverName !== undefined) {
-    if (merged.serverName !== undefined && merged.serverName !== serverName)
-      conflict = true
-    else merged.serverName = serverName
-  }
-  if (toolName !== undefined) {
-    if (merged.toolName !== undefined && merged.toolName !== toolName)
-      conflict = true
-    else merged.toolName = toolName
-  }
-  if (conflict) merged.conflict = true
-  conv.reportedToolCalls.set(update.toolCallId, merged)
-  if (conflict) return 'conflict'
-  return existing === undefined ? 'created' : 'merged'
-}
-
-/** Whether `rawInput` carries no arguments at all (MCP server loading probes). */
-export function isEmptyInput(rawInput: unknown): boolean {
-  if (rawInput === undefined || rawInput === null) return true
-  if (typeof rawInput === 'string') return rawInput.trim().length === 0
-  if (Array.isArray(rawInput)) return rawInput.length === 0
-  if (isRecord(rawInput)) return Object.keys(rawInput).length === 0
-  return false
 }

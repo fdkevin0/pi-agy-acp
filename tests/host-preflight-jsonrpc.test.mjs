@@ -37,7 +37,7 @@ import {
 } from '../src/preflight.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
-import { atomicWriteFile } from '../src/util.ts'
+import { atomicWriteFile, isPathContained } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(here)
@@ -84,6 +84,22 @@ test('atomicWriteFile writes atomically and rejects symlink and directory target
   const dirPath = join(root, 'subdir')
   mkdirSync(dirPath)
   assert.throws(() => atomicWriteFile(dirPath, 'hijacked'), /symlink|non-regular/i)
+
+  // ifChanged skips rewrite when regular content matches and still rejects symlinks.
+  const before = statSync(target, { bigint: true })
+  atomicWriteFile(target, 'hello-world', { ifChanged: true })
+  assert.equal(statSync(target, { bigint: true }).ino, before.ino)
+  assert.throws(
+    () => atomicWriteFile(linkPath, 'original', { ifChanged: true }),
+    /symlink|non-regular/i,
+  )
+})
+
+test('isPathContained enforces strict containment inside root', () => {
+  assert.equal(isPathContained('/tmp/root', '/tmp/root/a/b'), true)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root'), false)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root-other/a'), false)
+  assert.equal(isPathContained('/tmp/root', '/tmp/outside'), false)
 })
 
 test(

@@ -39,6 +39,8 @@ const HISTORY_OVERHEAD_BYTES =
   utf8Bytes(HISTORY_OPEN) +
   utf8Bytes(HISTORY_CLOSE) +
   OMISSION_NOTICE_RESERVE_BYTES
+/** Minimum history body budget before moving preamble into prelude prompt(s). */
+const MIN_HISTORY_BUDGET_BYTES = 1024
 
 /**
  * Live input for a rebuild whose trailing messages are all tool results (for
@@ -289,9 +291,23 @@ export function replayPrompt(
     preamble,
     utf8Bytes(preamble),
     inputBlocks,
-    textBytes(inputBlocks),
+    promptTextBytes(inputBlocks),
     options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES,
   )
+}
+
+/**
+ * Split oversized harness instructions into one or more prelude prompts
+ * (each <= {@link PRELUDE_CHUNK_BYTES} plus a short acknowledgement footer).
+ */
+export function instructionPreludes(instructions: string): AcpPromptBlock[][] {
+  const parts = splitWithinBytes(instructions, PRELUDE_CHUNK_BYTES)
+  return parts.map((text, index) => [
+    {
+      type: 'text' as const,
+      text: `${text}${preludeAck(index + 1, parts.length)}`,
+    },
+  ])
 }
 
 /**
@@ -319,17 +335,19 @@ export function openingPrompts(
   const maxBytes = options.maxHistoryBytes ?? REPLAY_BUDGET_BYTES
   const inputBlocks = liveInputBlocks(input)
   const preambleBytes = utf8Bytes(preamble)
-  const inputBytes = textBytes(inputBlocks)
-  const historyOverhead = history.length > 0 ? HISTORY_OVERHEAD_BYTES : 0
+  const inputBytes = promptTextBytes(inputBlocks)
   // Without history, avoid an extra prelude LLM round-trip while preamble + input still fit under agy's 192 KB cap.
   const singlePromptLimit =
-    history.length > 0 || options.maxHistoryBytes !== undefined
+    options.maxHistoryBytes !== undefined
       ? maxBytes
       : Math.max(maxBytes, PRELUDE_CHUNK_BYTES)
-  if (
+  const fitsSinglePrompt =
     preamble.length === 0 ||
-    preambleBytes + inputBytes + historyOverhead <= singlePromptLimit
-  ) {
+    (history.length > 0
+      ? maxBytes - preambleBytes - inputBytes - HISTORY_OVERHEAD_BYTES >
+        MIN_HISTORY_BUDGET_BYTES
+      : preambleBytes + inputBytes <= singlePromptLimit)
+  if (fitsSinglePrompt) {
     return [
       buildReplayPrompt(
         history,
@@ -341,15 +359,8 @@ export function openingPrompts(
       ),
     ]
   }
-  const parts = splitWithinBytes(preamble, PRELUDE_CHUNK_BYTES)
-  const preludes = parts.map((text, index) => [
-    {
-      type: 'text' as const,
-      text: `${text}${preludeAck(index + 1, parts.length)}`,
-    },
-  ])
   return [
-    ...preludes,
+    ...instructionPreludes(preamble),
     buildReplayPrompt(history, '', 0, inputBlocks, inputBytes, maxBytes),
   ]
 }
@@ -362,7 +373,8 @@ function preludeAck(part: number, total: number): string {
   return `\n[Harness instructions part ${part} of ${total}. ${next} Reply with only OK and do not call any tools.]`
 }
 
-function textBytes(blocks: readonly AcpPromptBlock[]): number {
+/** Total UTF-8 byte length of text blocks in one ACP prompt. */
+export function promptTextBytes(blocks: readonly AcpPromptBlock[]): number {
   return blocks.reduce(
     (total, block) =>
       total + (block.type === 'text' ? utf8Bytes(block.text) : 0),
