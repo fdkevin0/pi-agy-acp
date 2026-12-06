@@ -21,12 +21,15 @@ import {
   formatStatus,
   formatQuotaStatus,
 } from './src/format.ts'
-import { quotaForModel, type QuotaSnapshot } from './src/quota.ts'
-import { abortable } from './src/util.ts'
+import type { QuotaSnapshot } from './src/quota.ts'
+import { quotaForModel } from './src/quota-match.ts'
+import { abortable, deferred } from './src/util.ts'
 
 export default function (
   pi: ExtensionAPI,
-  host: Partial<Pick<RuntimeHost, 'runCommand' | 'spawnAcp' | 'quotaNow'>> = {},
+  host: Partial<Pick<RuntimeHost, 'runCommand' | 'spawnAcp' | 'quotaNow'>> & {
+    createRuntime?: (runtimeHost: RuntimeHost) => AntigravityRuntime
+  } = {},
 ) {
   const envQuotaDisplay = asQuotaDisplay(process.env.PI_AGY_QUOTA_DISPLAY)
   const debug = process.env.PI_AGY_DEBUG === '1'
@@ -35,14 +38,19 @@ export default function (
     command: process.env.PI_AGY_COMMAND || '',
     home: process.env.PI_AGY_HOME || '',
   }
+  type RuntimeState =
+    | { kind: 'active'; runtime: AntigravityRuntime }
+    | { kind: 'resetting'; promise: Promise<void>; previous: AntigravityRuntime }
+    | { kind: 'disposed' }
   let refreshDepth = 0
   let uiEpoch = 0
-  let shutDown = false
-  let runtime!: AntigravityRuntime
-  let activeRuntime: AntigravityRuntime | undefined
-  let resetting: Promise<void> | undefined
+  let state!: RuntimeState
+  const currentState = (): RuntimeState => state
+  const activeRuntime = (): AntigravityRuntime | undefined =>
+    state.kind === 'active' ? state.runtime : undefined
   const createRuntime = () => {
-    const instance: AntigravityRuntime = new AntigravityRuntime({
+    let instance!: AntigravityRuntime
+    const runtimeHost: RuntimeHost = {
       config,
       spawnAcp: host.spawnAcp ?? spawnAcp,
       runCommand: host.runCommand ?? runCommand,
@@ -56,14 +64,17 @@ export default function (
           : () => {},
       },
       onModelsChanged: () => {
-        if (refreshDepth === 0 && !shutDown && activeRuntime === instance)
-          register()
+        if (refreshDepth === 0 && activeRuntime() === instance) register()
       },
-    })
+    }
+    instance = host.createRuntime
+      ? host.createRuntime(runtimeHost)
+      : new AntigravityRuntime(runtimeHost)
     return instance
   }
-  runtime = activeRuntime = createRuntime()
-  const home = runtime.status().home
+  const initialRuntime = createRuntime()
+  state = { kind: 'active', runtime: initialRuntime }
+  const home = initialRuntime.status().home
   let quotaDisplay: QuotaDisplay =
     envQuotaDisplay ??
     readQuotaDisplayPreference(home) ??
@@ -71,10 +82,13 @@ export default function (
   const waitForActiveRuntime = async (
     signal?: AbortSignal,
   ): Promise<AntigravityRuntime> => {
-    while (resetting) await abortable(resetting, signal)
-    if (shutDown || !activeRuntime)
-      throw new Error('Antigravity ACP runtime is disposed.')
-    return activeRuntime
+    for (;;) {
+      const current = currentState()
+      if (current.kind === 'active') return current.runtime
+      if (current.kind === 'disposed')
+        throw new Error('Antigravity ACP runtime is disposed.')
+      await abortable(current.promise, signal)
+    }
   }
   const streamRuntime: StreamRuntime = {
     async *stream(request) {
@@ -83,8 +97,9 @@ export default function (
     },
   }
   const models = (
-    target: AntigravityRuntime = activeRuntime ?? runtime,
+    target: AntigravityRuntime | undefined = activeRuntime(),
   ): ProviderModelConfig[] => {
+    if (!target) return []
     const input = target.catalog.inputModalities()
     return target.catalog.list().map((m) => {
       const efforts = target.catalog.effortsFor(m.id)
@@ -123,7 +138,7 @@ export default function (
       refreshModels: async (context) => {
         refreshDepth++
         try {
-          let current = activeRuntime
+          let current = activeRuntime()
           if (context?.allowNetwork !== false && !context?.signal?.aborted) {
             current = await waitForActiveRuntime(context?.signal)
             await current.warmup({
@@ -131,7 +146,7 @@ export default function (
               signal: context?.signal,
             })
           }
-          return models(current ?? activeRuntime ?? runtime)
+          return models(current)
         } finally {
           refreshDepth--
         }
@@ -146,7 +161,8 @@ export default function (
   let pendingSettle: PendingSettle | undefined
   const warned = new Set<string>()
   const clearStatusDisplay = (ctx?: ExtensionContext) => {
-    if (!shutDown && ctx?.hasUI) ctx.ui.setStatus(config.provider, undefined)
+    if (currentState().kind !== 'disposed' && ctx?.hasUI)
+      ctx.ui.setStatus(config.provider, undefined)
   }
   const invalidatePendingUi = () => {
     uiEpoch++
@@ -157,7 +173,11 @@ export default function (
     snapshot?: QuotaSnapshot,
     model = ctx.model,
   ) => {
-    if (!shutDown && activeRuntime && ctx.hasUI && model?.provider === config.provider)
+    if (
+      currentState().kind === 'active' &&
+      ctx.hasUI &&
+      model?.provider === config.provider
+    )
       ctx.ui.setStatus(
         config.provider,
         snapshot
@@ -165,43 +185,61 @@ export default function (
           : undefined,
       )
   }
-  const reset = () => {
+  const reset = (): Promise<void> => {
     invalidatePendingUi()
     warned.clear()
-    activeRuntime = undefined
-    if (resetting) return resetting
-    const previous = runtime
-    resetting = (async () => {
-      try {
-        await previous.dispose()
-        if (shutDown) return
-        runtime = activeRuntime = createRuntime()
-      } finally {
-        resetting = undefined
-      }
-    })()
-    return resetting
+    const current = currentState()
+    if (current.kind === 'disposed') return Promise.resolve()
+    if (current.kind === 'resetting') return current.promise
+    const previous = current.runtime
+    const done = deferred<void>()
+    state = { kind: 'resetting', promise: done.promise, previous }
+    const finish = () => {
+      const latest = currentState()
+      if (latest.kind === 'resetting' && latest.promise === done.promise)
+        state = { kind: 'active', runtime: createRuntime() }
+    }
+    try {
+      void Promise.resolve(previous.dispose()).then(
+        () => {
+          finish()
+          done.resolve()
+        },
+        (error) => {
+          finish()
+          done.reject(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
+    } catch (error) {
+      finish()
+      done.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+    return done.promise
   }
-  pi.on('session_tree', () => activeRuntime?.resetConversations())
-  pi.on('session_compact', () => activeRuntime?.resetConversations())
+  pi.on('session_tree', () => activeRuntime()?.resetConversations())
+  pi.on('session_compact', () => activeRuntime()?.resetConversations())
   pi.on('session_start', async (event, ctx) => {
     invalidatePendingUi()
     clearStatusDisplay(ctx)
     const epoch = uiEpoch
-    if (resetting) await resetting.catch(() => {})
-    if (shutDown) return
+    let current: AntigravityRuntime
+    try {
+      current = await waitForActiveRuntime()
+    } catch {
+      return
+    }
     if (['new', 'resume', 'fork'].includes(event.reason))
-      await activeRuntime?.resetConversations()
-    if (!shutDown && epoch === uiEpoch)
-      updateStatus(ctx, activeRuntime?.quota.peek())
+      await current.resetConversations()
+    if (activeRuntime() === current && epoch === uiEpoch)
+      updateStatus(ctx, current.quota.peek())
   })
   pi.on('session_shutdown', async (_event, ctx) => {
     invalidatePendingUi()
     clearStatusDisplay(ctx)
-    shutDown = true
-    activeRuntime = undefined
-    if (resetting) await resetting.catch(() => {})
-    await runtime.dispose()
+    const previous = currentState()
+    state = { kind: 'disposed' }
+    if (previous.kind === 'resetting') await previous.promise.catch(() => {})
+    else if (previous.kind === 'active') await previous.runtime.dispose()
   })
   pi.on('cache_warming_decision', (_event, ctx) =>
     ctx.model?.provider === config.provider ? { action: 'stop' } : undefined,
@@ -215,10 +253,11 @@ export default function (
   )
   pi.on('model_select', (event, ctx) => {
     clearStatusDisplay(ctx)
+    const current = activeRuntime()
     if (
       event.model?.provider === config.provider &&
       pendingSettle &&
-      pendingSettle.runtime === activeRuntime
+      pendingSettle.runtime === current
     ) {
       // Advance uiEpoch so in-flight session_start or command updates cannot
       // overwrite the new model, while retargeting the active settled check.
@@ -228,36 +267,36 @@ export default function (
     } else {
       invalidatePendingUi()
     }
-    updateStatus(ctx, activeRuntime?.quota.peek(), event.model)
+    updateStatus(ctx, current?.quota.peek(), event.model)
   })
   pi.on('agent_settled', (_event, ctx) => {
     // Pi 1.5.2 AgentSession._emitAgentSettled runs after tools and the run finish.
-    activeRuntime?.settleSession(ctx.sessionManager.getSessionId())
-    const current = activeRuntime
-    if (!current || !ctx.hasUI || ctx.model?.provider !== config.provider) return
+    const current = activeRuntime()
+    if (!current) return
+    current.settleConversation(ctx.sessionManager.getSessionId())
+    if (!ctx.hasUI || ctx.model?.provider !== config.provider) return
     if (pendingSettle?.runtime === current) {
       pendingSettle.ctx = ctx
       pendingSettle.model = ctx.model
       return
     }
-    const state: PendingSettle = {
+    const settle: PendingSettle = {
       runtime: current,
       ctx,
       model: ctx.model,
     }
-    pendingSettle = state
+    pendingSettle = settle
     void current.quota
       .read(false)
       .then((snapshot) => {
         if (
-          shutDown ||
-          pendingSettle !== state ||
-          state.runtime !== activeRuntime ||
+          pendingSettle !== settle ||
+          activeRuntime() !== settle.runtime ||
           snapshot.status !== 'ok'
         )
           return
-        const targetCtx = state.ctx
-        const model = state.model
+        const targetCtx = settle.ctx
+        const model = settle.model
         if (!targetCtx.hasUI || model?.provider !== config.provider) return
         updateStatus(targetCtx, snapshot, model)
         const quota = quotaForModel(snapshot, model)
@@ -283,20 +322,17 @@ export default function (
       })
       .catch(() => {})
       .finally(() => {
-        if (pendingSettle === state) pendingSettle = undefined
+        if (pendingSettle === settle) pendingSettle = undefined
       })
   })
-  const readQuotaSafe = async (): Promise<QuotaSnapshot> => {
-    if (!activeRuntime)
-      return {
-        status: 'error',
-        updatedAt: new Date().toISOString(),
-        groups: [],
-        error: 'Antigravity ACP runtime is disposed.',
-      }
+  const readQuotaSafe = async (
+    signal?: AbortSignal,
+  ): Promise<QuotaSnapshot | null> => {
     try {
-      return await activeRuntime.readQuota(true)
+      const current = activeRuntime() ?? (await waitForActiveRuntime(signal))
+      return await current.readQuota(true)
     } catch (err) {
+      if (signal?.aborted) return null
       return {
         status: 'error',
         updatedAt: new Date().toISOString(),
@@ -312,16 +348,27 @@ export default function (
   const refreshModelsSafe = async (
     signal?: AbortSignal,
   ): Promise<RefreshOutcome> => {
-    const current = activeRuntime
-    if (!current) {
-      return {
-        status: 'error',
-        error: 'Antigravity ACP runtime is disposed.',
-      }
-    }
     try {
+      const current = activeRuntime() ?? (await waitForActiveRuntime(signal))
       await current.warmup({ force: true, signal })
       return { status: 'ok', count: current.catalog.list().length }
+    } catch (err) {
+      if (signal?.aborted) return { status: 'cancelled' }
+      return {
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+  type StatusWaitOutcome =
+    | { status: 'ok'; runtime: AntigravityRuntime }
+    | { status: 'cancelled' }
+    | { status: 'error'; error: string }
+  const waitForStatusRuntime = async (
+    signal?: AbortSignal,
+  ): Promise<StatusWaitOutcome> => {
+    try {
+      return { status: 'ok', runtime: await waitForActiveRuntime(signal) }
     } catch (err) {
       if (signal?.aborted) return { status: 'cancelled' }
       return {
@@ -363,7 +410,7 @@ export default function (
       return items.length > 0 ? items : null
     },
     handler: async (args, ctx) => {
-      if (shutDown) return
+      if (currentState().kind === 'disposed') return
       const tokens = args.trim().split(/\s+/).filter(Boolean)
       const command = tokens[0] ?? ''
       const requestedDisplay =
@@ -377,7 +424,7 @@ export default function (
           { status: 'cancelled' },
           refreshModelsSafe,
         )
-        if (shutDown) return
+        if (currentState().kind === 'disposed') return
         if (outcome.status === 'cancelled') {
           ctx.ui.notify('Model refresh cancelled', 'info')
           return
@@ -398,7 +445,8 @@ export default function (
       if (command === 'reset' && tokens.length === 1) {
         clearStatusDisplay(ctx)
         await reset()
-        if (!shutDown) ctx.ui.notify('Antigravity ACP sessions reset', 'info')
+        if (currentState().kind !== 'disposed')
+          ctx.ui.notify('Antigravity ACP sessions reset', 'info')
         return
       }
       const isStatus =
@@ -425,11 +473,12 @@ export default function (
           ctx,
           'Fetching Antigravity quota...',
           null,
-          () => readQuotaSafe(),
+          readQuotaSafe,
         )
-        if (shutDown) return
+        if (currentState().kind === 'disposed') return
         if (snapshot === null) {
-          if (epoch === uiEpoch) updateStatus(ctx, activeRuntime?.quota.peek())
+          if (epoch === uiEpoch)
+            updateStatus(ctx, activeRuntime()?.quota.peek())
           ctx.ui.notify('Quota check cancelled', 'info')
           return
         }
@@ -438,10 +487,24 @@ export default function (
       if (snapshot) {
         notice = formatQuota(snapshot, undefined, quotaDisplay)
       } else {
-        const current = activeRuntime
+        let current = activeRuntime()
         if (!current) {
-          ctx.ui.notify('Antigravity ACP runtime is disposed.', 'error')
-          return
+          const outcome = await withLoader<StatusWaitOutcome>(
+            ctx,
+            'Waiting for Antigravity reset...',
+            { status: 'cancelled' },
+            waitForStatusRuntime,
+          )
+          if (currentState().kind === 'disposed') return
+          if (outcome.status === 'cancelled') {
+            ctx.ui.notify('Status check cancelled', 'info')
+            return
+          }
+          if (outcome.status === 'error') {
+            ctx.ui.notify(outcome.error, 'error')
+            return
+          }
+          current = outcome.runtime
         }
         notice = formatStatus(
           current.status(
@@ -450,7 +513,7 @@ export default function (
         )
       }
       if (epoch === uiEpoch)
-        updateStatus(ctx, snapshot ?? activeRuntime?.quota.peek())
+        updateStatus(ctx, snapshot ?? activeRuntime()?.quota.peek())
       ctx.ui.notify(notice.text, notice.level)
     },
   })

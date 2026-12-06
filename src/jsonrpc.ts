@@ -7,6 +7,7 @@
  */
 
 import type { Readable, Writable } from 'node:stream'
+import { isRecord } from './util.ts'
 
 /** Structured JSON-RPC error object as carried on the wire. */
 export interface JsonRpcErrorObject {
@@ -241,13 +242,8 @@ export class JsonRpcPeer {
     let message: Record<string, unknown>
     try {
       const parsed: unknown = JSON.parse(line)
-      if (
-        parsed === null ||
-        typeof parsed !== 'object' ||
-        Array.isArray(parsed)
-      )
-        throw new Error('not an object')
-      message = parsed as Record<string, unknown>
+      if (!isRecord(parsed)) throw new Error('not an object')
+      message = parsed
     } catch (_malformedFrame) {
       // A malformed frame is dropped; the link and in-flight requests stay usable.
       this.handlers.onProtocolError?.(`unparsable frame: ${line.slice(0, 200)}`)
@@ -267,11 +263,7 @@ export class JsonRpcPeer {
       if (pending === undefined) return
       this.pending.delete(id)
       if (message.error !== undefined) {
-        if (
-          message.error === null ||
-          typeof message.error !== 'object' ||
-          Array.isArray(message.error)
-        ) {
+        if (!isRecord(message.error)) {
           this.handlers.onProtocolError?.(
             `invalid error response for id ${id}: ${line.slice(0, 200)}`,
           )
@@ -283,7 +275,7 @@ export class JsonRpcPeer {
           )
           return
         }
-        const rpc = message.error as JsonRpcErrorObject
+        const rpc = message.error
         pending.reject(
           new JsonRpcRemoteError(pending.method, {
             code: typeof rpc.code === 'number' ? rpc.code : -32603,

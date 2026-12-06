@@ -1,13 +1,15 @@
 import type { QuotaDisplay } from './config.ts'
 import {
   clampFraction,
-  EXPLICIT_MEMBERS_PREFIX,
-  quotaForModel,
   type AccountInfo,
   type QuotaBucket,
-  type QuotaModelRef,
   type QuotaSnapshot,
 } from './quota.ts'
+import {
+  EXPLICIT_MEMBERS_PREFIX,
+  quotaForModel,
+  type QuotaModelRef,
+} from './quota-match.ts'
 import type { RuntimeStatus } from './runtime.ts'
 
 export interface FormattedNotice {

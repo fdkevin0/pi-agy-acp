@@ -341,6 +341,29 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
   const authErr = mapError(new Error('Authentication required'))
   assert.equal(authErr.code, 'AUTH')
   assert.match(authErr.message, /agy acp --login/)
+  const auth401 = mapError(new Error('HTTP 401 UNAUTHENTICATED: token expired'))
+  assert.equal(auth401.code, 'AUTH')
+  const perm403 = mapError(
+    new Error('HTTP 403 PERMISSION_DENIED: Account lacks model access'),
+  )
+  assert.equal(perm403.code, 'SERVER')
+  assert.match(perm403.message, /Account lacks model access/)
+  assert.equal(
+    mapError(
+      new Error(
+        "HTTP 429 RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'requests per minute'",
+      ),
+    ).code,
+    'RATE_LIMIT',
+  )
+  assert.equal(
+    mapError(
+      new Error(
+        'INVALID_ARGUMENT (code 400): input exceeds maximum number of tokens',
+      ),
+    ).code,
+    'CONTEXT_WINDOW_EXCEEDED',
+  )
   const prepaid = await result(
     {
       async *stream() {

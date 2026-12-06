@@ -164,24 +164,30 @@ test('classifyStepErrorPayload classifies QUOTA_EXHAUSTED in both JSON and proto
   assert.equal(modifiedRateLimit3?.kind, 'rate_limit')
   assert.equal(modifiedRateLimit3?.code, 'RATE_LIMIT')
 
-  // Context/token window limits must not misclassify as QUOTA in classifyStepErrorPayload.
-  assert.equal(
-    classifyStepErrorPayload('context window limit reached', false),
-    undefined,
+  // Context/token window limits classify as CONTEXT_WINDOW_EXCEEDED rather than QUOTA.
+  const ctxLimit = classifyStepErrorPayload('context window limit reached', false)
+  assert.equal(ctxLimit?.kind, 'context_window')
+  assert.equal(ctxLimit?.code, 'CONTEXT_WINDOW_EXCEEDED')
+  const tokLimit = classifyStepErrorPayload('token limit reached', false)
+  assert.equal(tokLimit?.kind, 'context_window')
+  assert.equal(tokLimit?.code, 'CONTEXT_WINDOW_EXCEEDED')
+
+  // RPM "quota metric" rate-limit errors must not misclassify as QUOTA.
+  const rpmQuotaMetric = classifyStepErrorPayload(
+    "HTTP 429 RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Generate Content API requests per minute'",
+    false,
   )
-  assert.equal(
-    classifyStepErrorPayload('token limit reached', false),
-    undefined,
-  )
+  assert.equal(rpmQuotaMetric?.kind, 'rate_limit')
+  assert.equal(rpmQuotaMetric?.code, 'RATE_LIMIT')
 })
 
-test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE variants and marks dirtySession', () => {
+test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE variants and marks needsRebuild', () => {
   const variant1 =
     'HTTP 400: messages.3.content.0.thinking.signature: Field required'
   assert.deepEqual(classifyStepErrorPayload(variant1, false), {
     kind: 'invalid_thinking_signature',
     code: 'PROVIDER_ERROR',
-    dirtySession: true,
+    needsRebuild: true,
     message:
       'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
   })
@@ -191,7 +197,7 @@ test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE varian
   assert.deepEqual(classifyStepErrorPayload(variant2, true), {
     kind: 'invalid_thinking_signature',
     code: 'PROVIDER_ERROR',
-    dirtySession: true,
+    needsRebuild: true,
     message:
       'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
   })
@@ -281,6 +287,73 @@ test('classifyStepErrorPayload classifies INVALID_ARGUMENT (code 400) image and 
   // Bare 400 in identifiers must not false-positive.
   assert.equal(
     classifyStepErrorPayload('trace_id=req_400_ok transient EOF', false),
+    undefined,
+  )
+})
+
+test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUTHENTICATED, 403/PERMISSION_DENIED, and overload messages accurately', () => {
+  const hiddenOverflow = classifyStepErrorPayload(
+    JSON.stringify({
+      error: {
+        code: 400,
+        status: 'INVALID_ARGUMENT',
+        message: 'Input exceeds the maximum number of tokens (1048576).',
+      },
+    }),
+    false,
+  )
+  assert.equal(hiddenOverflow?.kind, 'context_window')
+  assert.equal(hiddenOverflow?.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.match(hiddenOverflow?.message ?? '', /maximum number of tokens/)
+
+  // Context overflow mentioning "capacity" must classify as CONTEXT_WINDOW_EXCEEDED, not RATE_LIMIT.
+  const ctxCapacity = classifyStepErrorPayload(
+    'Input exceeds context window capacity',
+    false,
+  )
+  assert.equal(ctxCapacity?.kind, 'context_window')
+  assert.equal(ctxCapacity?.code, 'CONTEXT_WINDOW_EXCEEDED')
+
+  // Deadline timeout mentioning "context" must not misclassify as context overflow.
+  assert.equal(
+    classifyStepErrorPayload('context deadline exceeded', false),
+    undefined,
+  )
+
+  const auth401 = classifyStepErrorPayload(
+    '{"error":{"code":401,"status":"UNAUTHENTICATED","message":"Invalid credentials"}}',
+    false,
+  )
+  assert.equal(auth401?.kind, 'auth')
+  assert.equal(auth401?.code, 'AUTH')
+  assert.match(auth401?.message ?? '', /agy acp --login/)
+
+  const perm403 = classifyStepErrorPayload(
+    JSON.stringify({
+      error: {
+        code: 403,
+        status: 'PERMISSION_DENIED',
+        message: 'Account is not enabled for this preview model.',
+      },
+    }),
+    false,
+  )
+  assert.equal(perm403?.kind, 'permission_denied')
+  assert.equal(perm403?.code, 'SERVER')
+  assert.match(perm403?.message ?? '', /Account is not enabled for this preview model/)
+
+  const overloaded = classifyStepErrorPayload(
+    'upstream backend overloaded, please retry shortly',
+    false,
+  )
+  assert.equal(overloaded?.kind, 'rate_limit')
+  assert.equal(overloaded?.code, 'RATE_LIMIT')
+  assert.doesNotMatch(overloaded?.message ?? '', /429 RESOURCE_EXHAUSTED/)
+  assert.match(overloaded?.message ?? '', /overloaded|capacity/i)
+
+  // Bare 401/403 in identifiers must not false-positive.
+  assert.equal(
+    classifyStepErrorPayload('trace_id=req_401_403_ok transient EOF', false),
     undefined,
   )
 })

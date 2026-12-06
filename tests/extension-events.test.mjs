@@ -8,7 +8,8 @@ import { initTheme } from '@earendil-works/pi-coding-agent'
 import extension from '../index.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { binaryFingerprint } from '../src/preflight.ts'
-import { QuotaReader, quotaForModel } from '../src/quota.ts'
+import { QuotaReader } from '../src/quota.ts'
+import { quotaForModel } from '../src/quota-match.ts'
 import { formatQuotaStatus } from '../src/format.ts'
 
 const provider = 'antigravity-acp'
@@ -139,6 +140,7 @@ function mountExtension(t, options = {}) {
       runCommand: options.runCommand,
       spawnAcp: options.spawnAcp,
       quotaNow: options.quotaNow,
+      createRuntime: options.createRuntime,
     },
   )
   const ctx = {
@@ -932,10 +934,6 @@ test('agent_settled during reset or shutdown disposal skips quota reads and does
   assert.equal(h.statuses.at(-1), undefined)
   assert.equal(h.notices.length, 0)
 
-  await h.command.handler('quota', h.ctx)
-  assert.equal(h.notices.at(-1).level, 'error')
-  assert.match(h.notices.at(-1).text, /disposed/)
-
   resetDisposing.resolve()
   await Promise.all([reset1, reset2])
   h.handlers.get('agent_settled')({}, h.ctx)
@@ -944,7 +942,7 @@ test('agent_settled during reset or shutdown disposal skips quota reads and does
   assert.equal(h.statuses.at(-1), 'AGY 90%')
   assert.deepEqual(
     h.notices.map((n) => n.level),
-    ['error', 'info', 'info', 'warning'],
+    ['info', 'info', 'warning'],
   )
 
   const staleQuota = Promise.withResolvers()
@@ -1167,7 +1165,7 @@ test('quota TTL throttles successes and failures, while force bypasses it', asyn
 test('agent settlement releases its session even after provider selection changes', (t) => {
   const settle = t.mock.method(
     AntigravityRuntime.prototype,
-    'settleSession',
+    'settleConversation',
     () => {},
   )
   const h = harness(t)
@@ -1859,4 +1857,282 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
   ])
   await h.command.handler('status', h.ctx)
   assert.match(h.notices.at(-1).text, /1 live · 0 active turn\(s\)/)
+})
+
+function makeFakeResetChild(sessionId, modelOption) {
+  const stdout = new PassThrough()
+  const exited = Promise.withResolvers()
+  const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+  const handlers = {
+    initialize: (req) =>
+      write({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+          agentCapabilities: { promptCapabilities: { image: true } },
+        },
+      }),
+    'session/new': (req) =>
+      write({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          sessionId,
+          configOptions: [{ id: 'model', options: [modelOption] }],
+        },
+      }),
+    'session/set_config_option': (req) =>
+      write({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
+    'session/prompt': (req) => {
+      write({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'ready' },
+          },
+        },
+      })
+      write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+    },
+    'session/close': (req) =>
+      write({ jsonrpc: '2.0', id: req.id, result: {} }),
+  }
+  return {
+    stdout,
+    exited: exited.promise,
+    stderrTail: () => '',
+    terminate: () => exited.resolve({ code: 0, signal: null }),
+    stdin: new Writable({
+      write(data, _encoding, done) {
+        const req = JSON.parse(data)
+        handlers[req.method](req)
+        done()
+      },
+    }),
+  }
+}
+
+function gatedDisposeFactory(enteredDispose, releaseDispose) {
+  class GatedDisposeRuntime extends AntigravityRuntime {
+    dispose() {
+      return super.dispose().then(async () => {
+        enteredDispose.resolve()
+        await releaseDispose.promise
+      })
+    }
+  }
+  const factories = [
+    (runtimeHost) => new GatedDisposeRuntime(runtimeHost),
+    (runtimeHost) => new AntigravityRuntime(runtimeHost),
+  ]
+  return (runtimeHost) => factories.shift()(runtimeHost)
+}
+
+test('/agy-acp status, quota, and refresh wait on an in-flight reset while offline refreshModels never reads a disposing runtime', async (t) => {
+  const enteredDispose = Promise.withResolvers()
+  const releaseDispose = Promise.withResolvers()
+  let spawns = 0
+  const spawnQueue = [
+    () =>
+      makeFakeResetChild('s-before-reset', {
+        value: 'gemini-4-argon',
+        name: 'Gemini 4 Argon',
+      }),
+    () =>
+      makeFakeResetChild('s-after-reset', {
+        value: 'gemini-4-neon',
+        name: 'Gemini 4 Neon',
+      }),
+  ]
+  const usageCalls = []
+  const runCommand = async (argv) => {
+    const replies = {
+      '--version': () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      usage: () => {
+        usageCalls.push(argv)
+        return usageOutput(liveGroups())
+      },
+    }
+    return replies[argv[1]]()
+  }
+  const h = harness(t, {
+    createRuntime: gatedDisposeFactory(enteredDispose, releaseDispose),
+    runCommand,
+    spawnAcp: () => {
+      spawns++
+      return spawnQueue.shift()()
+    },
+  })
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const transcript = {
+    messages: [{ role: 'user', content: 'hi', timestamp: 1 }],
+  }
+
+  // Populate initial runtime catalog before triggering reset.
+  const initial = await h.registrations[0]
+    .streamSimple(model, transcript, { sessionId: 'reset-race-1' })
+    .result()
+  assert.equal(initial.stopReason, 'stop')
+  assert.equal(spawns, 1)
+
+  const resetDone = h.command.handler('reset', h.ctx)
+  await enteredDispose.promise
+
+  // Offline refreshModels must not fall back to the disposing runtime's catalog.
+  const offlineDuringReset = await h.registrations[0].refreshModels({
+    allowNetwork: false,
+  })
+  assert.deepEqual(offlineDuringReset, [])
+
+  const statusDone = h.command.handler('status', h.ctx)
+  const quotaDone = h.command.handler('quota', h.ctx)
+  const refreshDone = h.command.handler('refresh', h.ctx)
+  await tick()
+  assert.equal(usageCalls.length, 0)
+  assert.equal(spawns, 1)
+  assert.equal(h.notices.length, 0)
+
+  releaseDispose.resolve()
+  await Promise.all([resetDone, statusDone, quotaDone, refreshDone])
+
+  assert.equal(usageCalls.length, 1)
+  assert.equal(spawns, 2)
+  assert.equal(
+    h.notices.some((n) => /disposed/.test(n.text)),
+    false,
+  )
+  assert.equal(
+    h.notices.some((n) => n.text === 'Antigravity ACP sessions reset'),
+    true,
+  )
+  assert.equal(
+    h.notices.some((n) => /Antigravity ACP ·/.test(n.text)),
+    true,
+  )
+  assert.equal(
+    h.notices.some((n) => /Antigravity Quota/.test(n.text)),
+    true,
+  )
+  assert.equal(
+    h.notices.some((n) => n.text === 'Refreshed Antigravity catalog (1 model)'),
+    true,
+  )
+  assert.deepEqual(
+    h.registrations.at(-1).models.map((m) => m.id),
+    ['gemini-4-neon'],
+  )
+})
+
+test('/agy-acp status, quota, and refresh waiting on reset honor TUI loader cancellation and stay silent on shutdown', async (t) => {
+  initTheme('dark', false)
+  const enteredDispose = Promise.withResolvers()
+  const releaseDispose = Promise.withResolvers()
+  let spawns = 0
+  const usageCalls = []
+  const h = harness(t, {
+    createRuntime: gatedDisposeFactory(enteredDispose, releaseDispose),
+    runCommand: async (argv) => {
+      const replies = {
+        '--version': () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+        usage: () => {
+          usageCalls.push(argv)
+          return usageOutput(liveGroups())
+        },
+      }
+      return replies[argv[1]]()
+    },
+    spawnAcp: () => {
+      spawns++
+      throw new Error('cancelled/shutdown commands must not spawn ACP')
+    },
+  })
+
+  const loaders = []
+  t.after(() => {
+    loaders.forEach((l) => l.dispose())
+  })
+  const tuiCtx = {
+    ...h.ctx,
+    mode: 'tui',
+    ui: {
+      ...h.ctx.ui,
+      custom(factory) {
+        return new Promise((resolve) => {
+          const loader = factory(
+            { requestRender() {} },
+            { fg: (_color, text) => text },
+            undefined,
+            (value) => {
+              loader.dispose()
+              resolve(value)
+            },
+          )
+          loaders.push(loader)
+        })
+      },
+    },
+  }
+
+  const resetDone = h.command.handler('reset', h.ctx)
+  await enteredDispose.promise
+
+  const statusCancelled = h.command.handler('status', tuiCtx)
+  const quotaCancelled = h.command.handler('quota', tuiCtx)
+  const refreshCancelled = h.command.handler('refresh', tuiCtx)
+  await tick()
+  assert.equal(loaders.length, 3)
+
+  loaders[0].handleInput('\x1b')
+  loaders[1].handleInput('\x1b')
+  loaders[2].handleInput('\x1b')
+  await Promise.all([statusCancelled, quotaCancelled, refreshCancelled])
+  assert.deepEqual(
+    h.notices.map((n) => n.text),
+    [
+      'Status check cancelled',
+      'Quota check cancelled',
+      'Model refresh cancelled',
+    ],
+  )
+
+  // Commands waiting on reset stay silent when session_shutdown disposes the runtime.
+  const silentCtx = {
+    ...h.ctx,
+    ui: {
+      ...h.ctx.ui,
+      notify() {
+        throw new Error('shutdown must suppress waiting command notices')
+      },
+    },
+  }
+  const statusShutdown = h.command.handler('status', silentCtx)
+  const quotaShutdown = h.command.handler('quota', silentCtx)
+  const refreshShutdown = h.command.handler('refresh', silentCtx)
+  const shutdownDone = h.handlers.get('session_shutdown')({}, h.ctx)
+  releaseDispose.resolve()
+  await Promise.all([
+    resetDone,
+    statusShutdown,
+    quotaShutdown,
+    refreshShutdown,
+    shutdownDone,
+  ])
+  assert.equal(usageCalls.length, 0)
+  assert.equal(spawns, 0)
 })

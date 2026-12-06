@@ -36,12 +36,15 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   complete. `<pi_history>` fills the remaining bytes of the 160,000-byte replay
   budget (`REPLAY_BUDGET_BYTES`, kept under `agy`'s 192,000-byte single
   `USER_INPUT` limit) newest-first. When `<system_instructions>` +
-  `<harness_tool_instructions>` + live input would starve history or exceed
-  `PRELUDE_CHUNK_BYTES` (`184,000` bytes), `openingPrompts()` sends the
-  instructions first as one or more prelude prompts (asking for `OK` with no
-  bound turn, while still inspecting SQLite hidden errors and marking the
-  session dirty on abort/failure) so `<pi_history>` and the live input stay
-  intact in the final prompt.
+  `<harness_tool_instructions>` + live input would starve non-empty history to
+  `<= 1,024` bytes or exceed `PRELUDE_CHUNK_BYTES` (`184,000` bytes),
+  `openingPrompts()` sends the instructions first as one or more prelude prompts
+  (asking for `OK` with no bound turn, while still inspecting SQLite hidden
+  errors and marking the conversation `needsRebuild` on abort/failure) so
+  `<pi_history>` and the live input stay intact in the final prompt. On resumed
+  turns (`session/resume`), oversized `<harness_tool_instructions>` combined
+  with live input likewise split into prelude prompt(s) so resumed inputs stay
+  under `agy`'s single-input cap.
 - If the single newest history item is an oversized tool result and remaining
   budget exceeds 1,024 bytes, it is head-truncated on UTF-8 code-point
   boundaries. Historical images render as `[image]`; trailing user images and
@@ -88,8 +91,10 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
     writable and unaborted.
 - `max_tokens` auto-continues up to `longDecodeContinuations` (3) when not
   relaying, resetting per-segment usage counters. Transient `agy` retry and
-  output-limit notices are suppressed and counted in `retryNotices`, while
-  terminal `Retries remaining: 0` passes through.
+  output-limit notices (`src/turn.ts`) are buffered across chunk boundaries,
+  suppressed without double-counting in `retryNotices` (stripping leading
+  notices when real model text follows in the same chunk), while terminal
+  `Retries remaining: 0` passes through.
 
 ## Model discovery and catalog caching
 
@@ -108,11 +113,13 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   mismatched fingerprint drops cached `contextWindows` while keeping models
   visible until re-probed without advancing the persisted fingerprint.
 - `reconcileBinaryFingerprint()` runs during `warmup()` and `runPreflight()`:
-  when an ACP front is idle with a stale binary fingerprint, it detaches the
-  stale process, closes the bridge, removes stale session artifacts, and marks
-  idle conversations dirty before probing the new binary. (If an ACP process is
-  already alive when `stream()` runs, `ensureReady()` reuses it without
-  re-checking the fingerprint until a refresh or process restart.)
+  when the binary fingerprint changes and either no ACP process is alive or the
+  front is idle and can restart, it invalidates `preflight` and
+  `resumableSessions`, detaches any stale process, closes the bridge, removes
+  stale session artifacts, and marks idle conversations `needsRebuild` before
+  probing the new binary. If an ACP process is already alive and active turns or
+  streams prevent a restart, invalidation is deferred so `status()` metadata and
+  session working directories stay intact until the front can restart cleanly.
 - Concurrent refreshes share a single discovery session; `/agy-acp refresh`
   (`force: true`) bypasses the cache. Standalone discovery tears down an
   ephemeral front process, bridge, and sweeper afterward unless a concurrent
@@ -123,43 +130,54 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 
 - **Capacity, atomic `LiveSession` state, and ephemeral sessions:** Each
   conversation stores its live binding in an atomic `LiveSession` object
-  (`sessionId`, `tenantKey`, `tenantSecret`, `process`) so a conversation is
-  either bound to one complete session or cleanly unbound. `capacityMutex`
-  enforces `maxLiveSessions` (16), evicting the oldest idle non-opening
-  conversation first and failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to
-  avoid parent/subagent deadlocks. Requests without a `sessionId` use ephemeral
-  `anon-*` keys torn down immediately after each idle step.
+  (`sessionId`, `tenantKey`, `process`) so a conversation is either bound to one
+  complete session or cleanly unbound (MCP bearer secrets and advertised tool
+  snapshots live exclusively on `TenantBinding`). `capacityMutex` enforces
+  `maxLiveSessions` (16), evicting the oldest idle conversation first and
+  failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to avoid parent/subagent
+  deadlocks. Requests without a `sessionId` use ephemeral `anon-*` keys torn
+  down immediately after each idle step.
 - **Idle sweeper and `session/resume`:** Runs every 60 s (`.unref()`) with a
   monotonic delta capped at 120 s per tick for sleep resilience. Idle
-  conversations expire after `idleSessionTtlMs` (30 min): clean, named
-  conversations close via `session/close` while retaining their SQLite DB in a
-  bounded `resumableSessions` map (`maxLiveSessions * 2`, LRU-evicted with
-  artifact cleanup), whereas dirty or ephemeral `anon-*` sessions delete their
-  artifacts immediately. Once no live sessions or in-flight streams remain and
-  the front has been idle past `idleSessionTtlMs`, the sweeper stops the ACP
-  process, MCP bridge, and itself (waiting for evicted sessions to close first).
-  On an idle front restart (`prepareHome(..., { cleanArtifacts: false })`),
-  retained DBs survive; when the next turn arrives with an intact system prompt
-  and history prefix, the runtime calls `session/resume` with a fresh MCP
-  tenant, re-applies model/effort via `select()`, and sends only the delta
-  input. Any `JsonRpcRemoteError` from `session/resume` (including `-32603` and
-  `-32002`) or history divergence cleans the dormant DB and falls back to
-  `session/new` + `replayPrompt()`. Unknown-session `-32002` errors from
-  `session/set_config_option` or `session/prompt` mark the conversation dirty
-  so the next turn rebuilds cleanly. Explicit teardown (`resetConversations()`,
-  `dispose()`, binary upgrade, LRU eviction) deletes dormant DBs immediately.
+  conversations expire after `idleSessionTtlMs` (30 min): `sweep()` serializes
+  eviction per conversation key under `mutex`, awaiting `session/close` before
+  parking clean, named conversations into a bounded `resumableSessions` map
+  (`maxLiveSessions * 2`, LRU-evicted with artifact cleanup) and removing the
+  live conversation entry inside the lock so an incoming `stream()` cannot race
+  `session/resume` against an in-flight `session/close`. Conversations marked
+  `needsRebuild` or ephemeral `anon-*` sessions delete their artifacts
+  immediately. Once no live sessions or in-flight streams remain and the front
+  has been idle past `idleSessionTtlMs`, the sweeper stops the ACP process, MCP
+  bridge, and itself (waiting for evicted sessions to close first). On an idle
+  front restart (`prepareHome(..., { cleanArtifacts: false })`), retained DBs
+  survive; `stream()` checks `resumableSessions` before computing a rebuild
+  plan, and when the next turn arrives with an intact system prompt and history
+  prefix, the runtime calls `session/resume` with a fresh MCP tenant, re-applies
+  model/effort via `select()`, and sends only the delta input. Any
+  `JsonRpcRemoteError` from `session/resume` (including `-32603` and `-32002`)
+  or history divergence cleans the dormant DB and falls back to `session/new` +
+  `replayPrompt()`. Unknown-session `-32002` errors from
+  `session/set_config_option` or `session/prompt` mark the conversation
+  `needsRebuild` so the next turn rebuilds cleanly. Explicit teardown
+  (`resetConversations()`, `dispose()`, binary upgrade, LRU eviction) deletes
+  dormant DBs immediately.
 - **Pi lifecycle resets:** Compaction, tree navigation, and `session_start`
   (`new`, `resume`, `fork`) perform a light reset (closing conversation sessions
   and artifacts while keeping the ACP process, bridge, and caches).
   `session_shutdown` and `/agy-acp reset` dispose the full runtime.
-- **Turn ownership and disposal:** Disposal is idempotent, drains in-flight
-  startup/bridge binding, cancels waiters, and rolls back late session replies
-  from obsolete processes or conversations. A turn owns cancellation through
-  streaming and parked execution until drained, `agent_settled` runs, or the
-  process exits (aborted/undrained turns wait up to 5 s for `promptSettled`);
-  only a fully drained `tool-calls` handoff preserves parked calls. First
-  interruption wins (`abandon` vs `fail`), and cancellation takes precedence
-  over buffered output.
+- **Turn ownership and disposal (`src/turn.ts`):** Disposal is idempotent,
+  drains in-flight startup/bridge binding, cancels waiters, and rolls back late
+  session replies from obsolete processes or conversations. `AcpTurn` tracks
+  liveness through a single `terminal` state (`completed` | `cancelled` |
+  `failed`): `fail()` immediately ends liveness for `status().activeTurns`,
+  permission grants, tool calls, `park()`, and `dropTurn()` without waiting for
+  a consumer to drain the error, while normal completion calls `complete()` to
+  release waiters without marking the turn cancelled. A turn owns cancellation
+  through streaming and parked execution until drained, `agent_settled`
+  (`settleConversation()`) runs, or the process exits (aborted/undrained turns
+  wait up to 5 s for `promptSettled`); only a fully drained `tool-calls` handoff
+  preserves parked calls. First interruption wins (`abandon` vs `fail`), and
+  cancellation takes precedence over buffered output.
 - **Subprocess hardening (`src/host.ts`, `src/preflight.ts`):**
   - Unix spawns `agy` in detached process groups (`-pid` `SIGTERM` → `SIGKILL`
     after 5 s for ACP or 1 s for helper commands); Windows terminates process
@@ -209,7 +227,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   the link; malformed `message.error` objects reject the pending request with
   `-32603`; unknown incoming agent requests return `-32601`.
 
-### Fail-closed permission policy
+### Fail-closed permission policy (`src/permissions.ts`)
 
 - Isolated `<PI_AGY_HOME>/agy/settings.json` sets
   `toolPermission: 'request-review'` and `agentMode: ''`.
@@ -245,13 +263,20 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   remains necessary in `agy` 1.5.23 because certain API errors (such as
   `INVALID_ARGUMENT (code 400)` on malformed images) still complete
   `session/prompt` with `stopReason: "end_turn"`:
+  - Context-window overflow phrases (checked before `INVALID_ARGUMENT`) →
+    `CONTEXT_WINDOW_EXCEEDED` so hidden `400` context overflows still trigger Pi
+    compaction
   - `QUOTA_EXHAUSTED` / explicit quota exhaustion → `QUOTA` (extracts reset
     timestamp/delay)
   - Thinking signature validation errors (`thinking.signature: Field required`
     or `Invalid \`signature\` in \`thinking\` block`) → `PROVIDER_ERROR` and
-    marks the session dirty for rebuild
-  - `429` / `RESOURCE_EXHAUSTED` (without explicit quota exhaustion) →
-    `RATE_LIMIT` (unified across both RPC `mapError()` and SQLite hidden errors)
+    marks `HiddenTurnError.needsRebuild` for clean rebuild
+  - `429` / `RESOURCE_EXHAUSTED` / `overloaded` / capacity / rate-limit errors
+    (without explicit quota exhaustion) → `RATE_LIMIT` (shared regexes across
+    both RPC `mapError()` and SQLite hidden errors)
+  - `401` / `UNAUTHENTICATED` → `AUTH`; `403` / `PERMISSION_DENIED` → `SERVER`
+    (preserving actionable detail instead of falling through to
+    `EMPTY_RESPONSE`)
   - `400` / `INVALID_ARGUMENT` (including malformed-image rejections) →
     `INVALID_REQUEST`
   - `404` / `NOT_FOUND` → `SERVER` if the model was reached, else
@@ -285,25 +310,32 @@ tool-heavy or continued turns:
 
 ## Quota reader and Pi stream contracts
 
-- **Quota reader and model matching (`src/quota.ts`):** Runs
-  `agy usage --output-format json` with closed `stdin`, a 1 MiB `stdout` cap, a
-  45 s timeout, and early abort if `stderr` matches `Authentication required`.
-  Uses a monotonic clock (`performance.now()`) for its 2-minute TTL, filters
-  `disabled === true` buckets, shares concurrent in-flight queries, and owns
-  model-to-group quota matching (`quotaForModel`), leaving `src/format.ts`
-  focused on TUI notice formatting.
+- **Quota reader (`src/quota.ts`) and model matching (`src/quota-match.ts`):**
+  `src/quota.ts` runs `agy usage --output-format json` with closed `stdin`, a
+  1 MiB `stdout` cap, a 45 s timeout, and early abort if `stderr` matches
+  `Authentication required`. Uses a monotonic clock (`performance.now()`) for
+  its 2-minute TTL, filters `disabled === true` buckets, and shares concurrent
+  in-flight queries. `src/quota-match.ts` owns model-to-group quota matching
+  (`quotaForModel`, explicit member lists, effort/thinking qualifiers, and
+  fail-closed ambiguity rejection), leaving `src/format.ts` focused on TUI
+  notice formatting.
 - **Account email scan (`src/quota.ts`):** Checks `cli.log` plus the newest 10
   contained `log/cli-*.log` and `log/acp-server-*.log` files (newest-first,
   realpath-deduplicated), reading the tail 64 KiB first and falling back to the
   head 64 KiB when larger, cached for 10 s by path stat signatures.
-- **Warning keys, UI freshness, and reset coordination (`index.ts`):** Visual
-  status clearing (`clearStatusDisplay`) is decoupled from invalidating pending
-  async UI work (`invalidatePendingUi`), so intra-provider `model_select`
-  retargets an in-flight settled check while discarding stale `session_start`
-  or command updates. Low-quota warning keys include group, bucket ID, window
-  label, reset time, and threshold (`20` or `5`). `streamSimple` and network
-  `refreshModels` wait on an in-flight `/agy-acp reset` (abortable via
-  `signal`) before using the replacement active runtime.
+- **Warning keys, UI freshness, and unified `RuntimeState` (`index.ts`):**
+  Visual status clearing (`clearStatusDisplay`) is decoupled from invalidating
+  pending async UI work (`invalidatePendingUi`), so intra-provider
+  `model_select` retargets an in-flight settled check while discarding stale
+  `session_start` or command updates. Low-quota warning keys include group,
+  bucket ID, window label, reset time, and threshold (`20` or `5`). Runtime
+  lifecycle is held in a single `RuntimeState` discriminated union
+  (`active` | `resetting` | `disposed`): `streamSimple`, network
+  `refreshModels`, `session_start`, and `/agy-acp status|quota|refresh` all wait
+  on an in-flight `/agy-acp reset` via `waitForActiveRuntime(signal)` (abortable
+  via TUI loader signal) and only treat the runtime as disposed when
+  `state.kind === 'disposed'`, while `models()` reads only when
+  `state.kind === 'active'`.
 - **Pi stream hooks (`src/pi-stream.ts`):**
   - `onPayload` can replace the request (strictly validated; invalid shapes
     throw `INVALID_PAYLOAD`; `sessionId` and `signal` are always preserved;
