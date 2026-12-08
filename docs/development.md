@@ -45,11 +45,10 @@ SQLite telemetry, and transport boundary invariants.
 | `src/pi-stream.ts`, `src/protocol.ts` | Pi message/stream conversion, hook contracts, and internal bridge event types. |
 | `src/runtime.ts`, `src/turn.ts`, `src/permissions.ts`, `src/history.ts` | Session orchestration, capacity/sweeper lifecycle, turn/retry/usage and pending/relayed tool-call logic, fail-closed permission identity verification, and history replay. |
 | `src/acp-process.ts`, `src/jsonrpc.ts`, `src/mcp-bridge.ts` | ACP stdio transport, NDJSON JSON-RPC peer, loopback MCP HTTP/SSE bridge, MCP bridge constants, schema compression, and tool deltas. |
-| `src/config.ts` | Default runtime thresholds, effort/display types, and atomic `settings.json` persistence. |
+| `src/config.ts` | Default runtime thresholds, package version, effort/display types, and atomic `settings.json` persistence. |
 | `src/host.ts`, `src/preflight.ts`, `src/session-db.ts` | Subprocess management and env/stderr hardening, binary discovery/fingerprinting/OAuth sync, and read-only session SQLite telemetry/error inspection and artifact cleanup. |
 | `src/catalog.ts`, `src/quota.ts`, `src/quota-match.ts`, `src/format.ts`, `src/util.ts` | Model catalog persistence, `agy usage` quota reader and login-log email lookup, model-to-group quota matching, TUI notice formatting, and shared utilities. |
-| `src/version.ts` | Package version read from `package.json` for ACP/MCP handshakes. |
-| `tests/` | Scripted local `agy` fixture (`fake-agy.mjs`), unit tests, and Pi integration tests. |
+| `tests/` | Shared helpers (`helpers.mjs`), scripted local `agy` fixture (`fake-agy.mjs`), pure unit tests, and black-box boundary/E2E tests. |
 
 Upstream provenance and licensing are recorded in [NOTICE](../NOTICE) and
 [LICENSE](../LICENSE).
