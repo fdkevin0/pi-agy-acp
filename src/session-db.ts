@@ -1,42 +1,26 @@
-/**
- * Read-only SQLite session database access, protobuf context-window decoding,
- * hidden upstream API error classification, and scoped artifact cleanup.
- * @module pi-agy-acp/session-db
- */
-
-import { realpathSync, rmSync, type BigIntStats } from 'node:fs'
+import { rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { LlmErrorCode } from './protocol.ts'
-import {
-  isPathContained,
-  lstatBigIntOrMissing,
-  lstatOrMissing,
-} from './util.ts'
 
-const EMPTY_BYTES = new Uint8Array(0)
 const MAX_VARINT_SHIFT = 63n
 const DEFAULT_MAX_META_ROWS = 64
 
-/** Context window telemetry decoded from `gen_metadata.data`. */
 export interface ContextWindowMetadata {
   maxContextTokens?: number
   estimatedTokensUsed?: number
 }
 
-/** Result of validating and statting one session's SQLite database and sidecars. */
 export type ResolvedSessionDb =
   | { kind: 'ok'; dbPath: string; stamp: string }
   | { kind: 'missing' }
   | { kind: 'invalid' }
 
-/** Per-table high-water marks read before a prompt segment begins. */
 export interface SessionCursors {
   nextMetaIdx: number
   lastStepIdx: number
 }
 
-/** Classified failure hidden inside a session's `steps` table after `end_turn` or `refusal`. */
 export type HiddenTurnErrorKind =
   | 'quota'
   | 'auth'
@@ -67,7 +51,6 @@ export interface HiddenTurnError {
   retryAfterSeconds?: number
 }
 
-/** Options for one merged `readSessionTurnData` query. */
 export interface ReadSessionTurnDataOptions {
   metaFloorIdx: number | null
   turnMetaFloorIdx?: number | null
@@ -77,7 +60,6 @@ export interface ReadSessionTurnDataOptions {
   maxMetaRows?: number
 }
 
-/** Telemetry and optional hidden API error observed from one session DB read. */
 export interface SessionTurnData {
   unchanged?: boolean
   stamp: string
@@ -88,7 +70,6 @@ export interface SessionTurnData {
 
 function isValidSessionId(sessionId: string): boolean {
   return (
-    typeof sessionId === 'string' &&
     sessionId.length > 0 &&
     !/[^A-Za-z0-9._-]/.test(sessionId) &&
     sessionId !== '.' &&
@@ -96,24 +77,10 @@ function isValidSessionId(sessionId: string): boolean {
   )
 }
 
-function isRealDirectory(path: string): boolean {
-  try {
-    const st = lstatOrMissing(path)
-    return st !== undefined && !st.isSymbolicLink() && st.isDirectory()
-  } catch {
-    return false
-  }
-}
-
-/**
- * Remove named entries inside a non-symlinked directory.
- * Never follows a replaced parent directory into paths outside the isolated home.
- */
 export function removeArtifacts(
   directory: string,
   names: readonly string[],
 ): void {
-  if (!isRealDirectory(directory)) return
   for (const name of names) {
     try {
       rmSync(join(directory, name), { recursive: true, force: true })
@@ -123,11 +90,9 @@ export function removeArtifacts(
   }
 }
 
-/** Remove only one closed ACP session's files; session ids come from the agent. */
 export function removeSessionArtifacts(home: string, sessionId: string): void {
   if (!isValidSessionId(sessionId)) return
   const appData = join(home, 'agy')
-  if (!isRealDirectory(appData)) return
   removeArtifacts(join(appData, 'conversations'), [
     `${sessionId}.db`,
     `${sessionId}.db-wal`,
@@ -146,7 +111,7 @@ function readVarint(
   let shift = 0n
   let pos = start
   while (pos < buf.length && shift <= MAX_VARINT_SHIFT) {
-    const byte = buf[pos++] as number
+    const byte = buf[pos++]!
     value |= BigInt(byte & 0x7f) << shift
     if ((byte & 0x80) === 0) return { value, next: pos }
     shift += 7n
@@ -154,176 +119,92 @@ function readVarint(
   return undefined
 }
 
-function skipField(
+function walkProto(
   buf: Uint8Array,
-  pos: number,
-  wireType: number,
-): number | undefined {
-  if (wireType === 0) return readVarint(buf, pos)?.next
-  if (wireType === 1) return pos + 8 <= buf.length ? pos + 8 : undefined
-  if (wireType === 2) {
-    const len = readVarint(buf, pos)
-    if (len === undefined) return undefined
-    const byteLen = Number(len.value)
-    if (!Number.isSafeInteger(byteLen) || byteLen < 0) return undefined
-    const end = len.next + byteLen
-    return end <= buf.length ? end : undefined
-  }
-  if (wireType === 5) return pos + 4 <= buf.length ? pos + 4 : undefined
-  return undefined
-}
-
-function scanMessage<T>(
-  buf: Uint8Array,
-  targetField: number,
-  expectedWireType: 0 | 2,
-  onMatch: (payload: Uint8Array, varint: bigint) => T | undefined,
-): T | undefined {
+  onField: (field: number, wire: number, varint: bigint, bytes?: Uint8Array) => void,
+): void {
   let pos = 0
-  let result: T | undefined
   while (pos < buf.length) {
     const tag = readVarint(buf, pos)
-    if (tag === undefined) break
+    if (!tag) return
     pos = tag.next
-    const fieldNumber = Number(tag.value >> 3n)
-    const wireType = Number(tag.value & 7n)
-    if (fieldNumber <= 0) break
-    if (fieldNumber === targetField && wireType === expectedWireType) {
-      if (wireType === 0) {
-        const val = readVarint(buf, pos)
-        if (val === undefined) break
-        pos = val.next
-        const matched = onMatch(EMPTY_BYTES, val.value)
-        if (matched !== undefined) result = matched
-        continue
-      }
-      const len = readVarint(buf, pos)
-      if (len === undefined) break
-      const byteLen = Number(len.value)
-      if (!Number.isSafeInteger(byteLen) || byteLen < 0) break
-      const end = len.next + byteLen
-      if (end > buf.length) break
-      const matched = onMatch(buf.subarray(len.next, end), 0n)
-      if (matched !== undefined) result = matched
-      pos = end
-      continue
-    }
-    const next = skipField(buf, pos, wireType)
-    if (next === undefined) break
-    pos = next
-  }
-  return result
-}
-
-function decodeCtxWindow(
-  ctxWindow: Uint8Array,
-): ContextWindowMetadata | undefined {
-  let maxContextTokens: number | undefined
-  let estimatedTokensUsed: number | undefined
-  let pos = 0
-  while (pos < ctxWindow.length) {
-    const tag = readVarint(ctxWindow, pos)
-    if (tag === undefined) break
-    pos = tag.next
-    const fieldNumber = Number(tag.value >> 3n)
-    const wireType = Number(tag.value & 7n)
-    if (fieldNumber <= 0) break
-    if (wireType === 0 && (fieldNumber === 1 || fieldNumber === 4)) {
-      const val = readVarint(ctxWindow, pos)
-      if (val === undefined) break
+    const field = Number(tag.value >> 3n)
+    const wire = Number(tag.value & 7n)
+    if (field <= 0) return
+    if (wire === 0) {
+      const val = readVarint(buf, pos)
+      if (!val) return
       pos = val.next
-      const num = Number(val.value)
-      if (val.value > 0n && Number.isSafeInteger(num)) {
-        if (fieldNumber === 1) estimatedTokensUsed = num
-        else maxContextTokens = num
-      }
-      continue
+      onField(field, wire, val.value)
+    } else if (wire === 2) {
+      const len = readVarint(buf, pos)
+      const byteLen = len ? Number(len.value) : -1
+      if (!len || !Number.isSafeInteger(byteLen) || byteLen < 0 || len.next + byteLen > buf.length)
+        return
+      const end = len.next + byteLen
+      onField(field, wire, 0n, buf.subarray(len.next, end))
+      pos = end
+    } else if (wire === 1 && pos + 8 <= buf.length) {
+      pos += 8
+    } else if (wire === 5 && pos + 4 <= buf.length) {
+      pos += 4
+    } else {
+      return
     }
-    const next = skipField(ctxWindow, pos, wireType)
-    if (next === undefined) break
-    pos = next
-  }
-  if (maxContextTokens === undefined && estimatedTokensUsed === undefined)
-    return undefined
-  return {
-    ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
-    ...(estimatedTokensUsed !== undefined ? { estimatedTokensUsed } : {}),
   }
 }
 
-/**
- * Decode context window telemetry from `gen_metadata.data` along protobuf wire path
- * `1 (chatModel) -> 9 (chatStart) -> 10 (ctxWindow) -> {1: estimated_tokens_used, 4: max_context_tokens}`.
- * @param blob - raw protobuf bytes from `gen_metadata.data`.
- * @returns positive token counts, or `undefined` when absent or malformed.
- */
+/** Decode `gen_metadata.data` along protobuf path `1 (chatModel) -> 9 (chatStart) -> 10 (ctxWindow) -> {1, 4}`. */
 export function extractContextWindowMetadata(
   blob: Uint8Array,
 ): ContextWindowMetadata | undefined {
   if (!(blob instanceof Uint8Array) || blob.length === 0) return undefined
-  return scanMessage(blob, 1, 2, (chatModel) =>
-    scanMessage(chatModel, 9, 2, (chatStart) =>
-      scanMessage(chatStart, 10, 2, (ctxWindow) => decodeCtxWindow(ctxWindow)),
-    ),
-  )
+  let result: ContextWindowMetadata | undefined
+  const descend = (buf: Uint8Array, path: readonly number[]): void => {
+    const [target, ...rest] = path
+    if (target === undefined) {
+      let maxContextTokens: number | undefined
+      let estimatedTokensUsed: number | undefined
+      walkProto(buf, (field, wire, val) => {
+        if (wire !== 0 || (field !== 1 && field !== 4) || val <= 0n) return
+        const num = Number(val)
+        if (!Number.isSafeInteger(num)) return
+        if (field === 1) estimatedTokensUsed = num
+        else maxContextTokens = num
+      })
+      if (maxContextTokens !== undefined || estimatedTokensUsed !== undefined)
+        result = {
+          ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+          ...(estimatedTokensUsed !== undefined ? { estimatedTokensUsed } : {}),
+        }
+      return
+    }
+    walkProto(buf, (field, wire, _val, bytes) => {
+      if (field === target && wire === 2 && bytes) descend(bytes, rest)
+    })
+  }
+  descend(blob, [1, 9, 10])
+  return result
 }
 
-/**
- * Validate a session's SQLite database path and sidecar files (`-wal`, `-shm`, `-journal`),
- * rejecting symlinks, non-regular files, and escapes outside `home`, and returning a
- * lightweight change stamp derived from the already-obtained `lstatSync` metadata.
- */
 export function resolveSessionDbPath(
   home: string,
   sessionId: string,
 ): ResolvedSessionDb {
   if (!isValidSessionId(sessionId)) return { kind: 'invalid' }
-  try {
-    const appData = join(home, 'agy')
-    const appStat = lstatOrMissing(appData)
-    if (appStat === undefined) return { kind: 'missing' }
-    if (appStat.isSymbolicLink() || !appStat.isDirectory())
-      return { kind: 'invalid' }
-
-    const convDir = join(appData, 'conversations')
-    const convStat = lstatOrMissing(convDir)
-    if (convStat === undefined) return { kind: 'missing' }
-    if (convStat.isSymbolicLink() || !convStat.isDirectory())
-      return { kind: 'invalid' }
-
-    if (!isPathContained(realpathSync(home), realpathSync(convDir)))
-      return { kind: 'invalid' }
-
-    const dbPath = join(convDir, `${sessionId}.db`)
-    const dbStat = lstatBigIntOrMissing(dbPath)
-    if (dbStat === undefined) return { kind: 'missing' }
-    if (dbStat.isSymbolicLink() || !dbStat.isFile()) return { kind: 'invalid' }
-
-    let walStat: BigIntStats | undefined
-    let journalStat: BigIntStats | undefined
-    // Reject symlinked or non-regular SQLite sidecar files before opening.
-    for (const suffix of ['-wal', '-shm', '-journal'] as const) {
-      const sidecarStat = lstatBigIntOrMissing(`${dbPath}${suffix}`)
-      if (sidecarStat === undefined) continue
-      if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
-        return { kind: 'invalid' }
-      }
-      if (suffix === '-wal') walStat = sidecarStat
-      else if (suffix === '-journal') journalStat = sidecarStat
-    }
-
-    const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
-    return { kind: 'ok', dbPath, stamp }
-  } catch {
-    return { kind: 'invalid' }
-  }
+  const dbPath = join(home, 'agy', 'conversations', `${sessionId}.db`)
+  const dbStat = statSync(dbPath, { bigint: true, throwIfNoEntry: false })
+  if (!dbStat) return { kind: 'missing' }
+  if (!dbStat.isFile()) return { kind: 'invalid' }
+  const walStat = statSync(`${dbPath}-wal`, { bigint: true, throwIfNoEntry: false })
+  const journalStat = statSync(`${dbPath}-journal`, { bigint: true, throwIfNoEntry: false })
+  const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
+  return { kind: 'ok', dbPath, stamp }
 }
 
-const DURATION_FULL_RE =
-  /^(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|[\u00b5\u03bc]s|ms|s|m|h))+$/
+const DURATION_FULL_RE = /^(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|[\u00b5\u03bc]s|ms|s|m|h))+$/
 const DURATION_PART_RE = /(\d+(?:\.\d*)?|\.\d+)(ns|[\u00b5\u03bc]s|ms|s|m|h)/g
-
-const DURATION_UNIT_SECONDS: Record<string, number> = {
+const DURATION_UNITS: Record<string, number> = {
   h: 3600,
   m: 60,
   s: 1,
@@ -333,44 +214,34 @@ const DURATION_UNIT_SECONDS: Record<string, number> = {
   ns: 1e-9,
 }
 
-/**
- * Parse a Go-style composite duration string (e.g. `32m51.529394773s`, `500ms`,
- * `250µs`, `250μs`, `1000ns`) into seconds, or `undefined` when malformed.
- */
 export function parseDurationSeconds(raw: string): number | undefined {
-  if (typeof raw !== 'string') return undefined
-  const trimmed = raw.trim()
-  if (trimmed.length === 0 || !DURATION_FULL_RE.test(trimmed)) return undefined
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed || !DURATION_FULL_RE.test(trimmed)) return undefined
   let total = 0
-  for (const match of trimmed.matchAll(DURATION_PART_RE)) {
-    const amount = Number(match[1])
-    const unit = DURATION_UNIT_SECONDS[match[2] as string]
-    if (!Number.isFinite(amount) || unit === undefined) return undefined
-    total += amount * unit
+  for (const [, amount, unit] of trimmed.matchAll(DURATION_PART_RE)) {
+    total += Number(amount) * DURATION_UNITS[unit!]!
   }
   return Number.isFinite(total) ? total : undefined
 }
 
-function extractPayloadField(
-  payload: string,
-  field: string,
-): string | undefined {
-  const jsonMatch = new RegExp(`"${field}"\\s*:\\s*"([^"]+)"`).exec(payload)
-  if (jsonMatch?.[1] !== undefined) return jsonMatch[1]
-  const protoQuoted = new RegExp(`\\b${field}\\s*:\\s*"([^"]+)"`).exec(payload)
-  if (protoQuoted?.[1] !== undefined) return protoQuoted[1]
-  const protoBare = new RegExp(`\\b${field}\\s*:\\s*([^\\s,}"]+)`).exec(payload)
-  if (protoBare?.[1] !== undefined) return protoBare[1]
-  return undefined
+function extractPayloadField(payload: string, field: string): string | undefined {
+  const match = new RegExp(`(?:"${field}"|\\b${field})\\s*:\\s*(?:"([^"]+)"|([^\\s,}"]+))`).exec(
+    payload,
+  )
+  return match?.[1] ?? match?.[2]
 }
 
-/** Auth failure phrases shared with runtime error classification. */
-export const AUTH_RE =
-  /authentication required|not logged in|\bunauthenticated\b|sign in|\b(?:http|status|code)\s*[:=]?\s*401\b|\(code\s+401\)|"code"\s*:\s*401/i
-/** Permission-denied phrases shared with runtime error classification. */
-export const PERMISSION_DENIED_RE =
-  /\b(?:http|status|code)\s*[:=]?\s*403\b|\(code\s+403\)|"code"\s*:\s*403|\bpermission_denied\b|\bforbidden\b/i
-/** Context-window overflow phrases shared with runtime error classification. */
+const statusCode = (code: number) =>
+  `\\b(?:http|status|code)\\s*[:=]?\\s*${code}\\b|\\(code\\s+${code}\\)|"code"\\s*:\\s*${code}`
+
+export const AUTH_RE = new RegExp(
+  `authentication required|not logged in|\\bunauthenticated\\b|sign in|${statusCode(401)}`,
+  'i',
+)
+export const PERMISSION_DENIED_RE = new RegExp(
+  `${statusCode(403)}|\\bpermission_denied\\b|\\bforbidden\\b`,
+  'i',
+)
 export const CONTEXT_WINDOW_RE =
   /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i
 const TIMEOUT_GUARD_RE = /\b(?:timeout|timed out|deadline)\b/i
@@ -379,42 +250,49 @@ const HARD_QUOTA_RE =
 const SOFT_QUOTA_RE = /quota|\bexceeded your\b|\blimit reached\b/i
 const RATE_LIMIT_PHRASE_RE =
   /\brate[\s_-]+limit\b|\btoo many requests\b|\b(?:requests?|tokens?)\s+per\s+(?:minute|second)\b|\b(?:rpm|tpm|qpm|qps)\b/i
-
-/**
- * Whether an error payload or message explicitly indicates quota/billing
- * exhaustion rather than a rate limit or context-window overflow.
- */
-export function isExplicitQuotaError(text: string): boolean {
-  if (HARD_QUOTA_RE.test(text)) return true
-  if (!SOFT_QUOTA_RE.test(text)) return false
-  return !RATE_LIMIT_PHRASE_RE.test(text) && !CONTEXT_WINDOW_RE.test(text)
-}
-
 const INVALID_THINKING_SIG_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
-/** Rate-limit and overload phrases shared with runtime error classification. */
-export const RATE_LIMIT_RE =
-  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b|\brate[\s_-]+limit\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
-const RATE_LIMIT_429_RE =
-  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b)/i
+const RATE_LIMIT_429_RE = new RegExp(`${statusCode(429)}|\\bresource[\\s_-]?exhausted\\b`, 'i')
 const OVERLOAD_RE = /\b(?:overloaded|capacity)\b/i
-const NOT_FOUND_RE =
-  /(?:HTTP\s+404|\(code\s+404\)|"code"\s*:\s*404|\bNOT_FOUND\b)/
-/** Invalid-argument phrases shared with runtime error classification. */
-export const INVALID_ARGUMENT_RE =
-  /(?:\b(?:http|status|code)\s*[:=]?\s*400\b|\(code\s+400\)|"code"\s*:\s*400|\binvalid_argument\b|\binvalid\s+(?:image|request|argument)\b|unable to process input image)/i
+export const RATE_LIMIT_RE = new RegExp(
+  `${RATE_LIMIT_429_RE.source}|\\brate[\\s_-]+limit\\b|\\btoo many requests\\b|${OVERLOAD_RE.source}`,
+  'i',
+)
+const NOT_FOUND_RE = /(?:HTTP\s+404|\(code\s+404\)|"code"\s*:\s*404|\bNOT_FOUND\b)/
+export const INVALID_ARGUMENT_RE = new RegExp(
+  `${statusCode(400)}|\\binvalid_argument\\b|\\binvalid\\s+(?:image|request|argument)\\b|unable to process input image`,
+  'i',
+)
 
-function extractErrorDetail(payload: string): string | undefined {
-  const field = extractPayloadField(payload, 'message')
-  const raw = (field ?? payload).replace(/\s+/g, ' ').trim()
-  if (raw.length === 0) return undefined
-  return raw.length > 240 ? `${raw.slice(0, 237)}...` : raw
+export function isExplicitQuotaError(text: string): boolean {
+  if (HARD_QUOTA_RE.test(text)) return true
+  return (
+    SOFT_QUOTA_RE.test(text) &&
+    !RATE_LIMIT_PHRASE_RE.test(text) &&
+    !CONTEXT_WINDOW_RE.test(text)
+  )
 }
 
-/**
- * Classify a terminal `steps` error payload (`step_type = 17`) into a structured
- * error for the runtime, or `undefined` for unclassified/transient payloads.
- */
+function extractErrorDetail(payload: string): string | undefined {
+  const raw = (extractPayloadField(payload, 'message') ?? payload)
+    .replace(/\s+/g, ' ')
+    .trim()
+  return !raw ? undefined : raw.length > 240 ? `${raw.slice(0, 237)}...` : raw
+}
+
+function parseRetryDelay(
+  payload: string,
+  fields: readonly string[],
+): { raw?: string; seconds?: number } {
+  for (const field of fields) {
+    const raw = extractPayloadField(payload, field)
+    if (raw === undefined) continue
+    const seconds = parseDurationSeconds(raw)
+    if (seconds !== undefined && seconds > 0) return { raw, seconds }
+  }
+  return {}
+}
+
 export function classifyStepErrorPayload(
   payload: string,
   reachedModel: boolean,
@@ -423,28 +301,19 @@ export function classifyStepErrorPayload(
 
   if (isExplicitQuotaError(payload)) {
     const resetTimestamp = extractPayloadField(payload, 'quotaResetTimeStamp')
-    const rawDelay =
-      extractPayloadField(payload, 'quotaResetDelay') ??
-      extractPayloadField(payload, 'retryDelay')
-    const parsedDelay =
-      rawDelay !== undefined ? parseDurationSeconds(rawDelay) : undefined
-    const retryAfterSeconds =
-      parsedDelay !== undefined && parsedDelay > 0 ? parsedDelay : undefined
-    const details: string[] = []
-    if (resetTimestamp !== undefined)
-      details.push(`resets at ${resetTimestamp}`)
-    if (rawDelay !== undefined && retryAfterSeconds !== undefined)
-      details.push(`retry in ${rawDelay}`)
-    const suffix = details.length > 0 ? ` (${details.join(', ')})` : ''
+    const delay = parseRetryDelay(payload, ['quotaResetDelay', 'retryDelay'])
+    const details = [
+      resetTimestamp ? `resets at ${resetTimestamp}` : '',
+      delay.raw ? `retry in ${delay.raw}` : '',
+    ].filter(Boolean)
     return {
       kind: 'quota',
       code: 'QUOTA',
-      message: `Antigravity quota exceeded${suffix}`,
-      ...(resetTimestamp !== undefined ? { resetTimestamp } : {}),
-      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      message: `Antigravity quota exceeded${details.length ? ` (${details.join(', ')})` : ''}`,
+      ...(resetTimestamp ? { resetTimestamp } : {}),
+      ...(delay.seconds !== undefined ? { retryAfterSeconds: delay.seconds } : {}),
     }
   }
-
   if (AUTH_RE.test(payload)) {
     return {
       kind: 'auth',
@@ -453,7 +322,6 @@ export function classifyStepErrorPayload(
         'Antigravity requires sign-in: run `agy` once in a terminal or `agy acp --login` for headless/SSH setups (401 UNAUTHENTICATED)',
     }
   }
-
   if (INVALID_THINKING_SIG_RE.test(payload)) {
     return {
       kind: 'invalid_thinking_signature',
@@ -463,30 +331,19 @@ export function classifyStepErrorPayload(
         'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
     }
   }
-
   if (!TIMEOUT_GUARD_RE.test(payload) && CONTEXT_WINDOW_RE.test(payload)) {
     const detail = extractErrorDetail(payload)
     return {
       kind: 'context_window',
       code: 'CONTEXT_WINDOW_EXCEEDED',
-      message:
-        detail !== undefined
-          ? `Antigravity context window exceeded: ${detail}`
-          : 'Antigravity context window exceeded',
+      message: detail
+        ? `Antigravity context window exceeded: ${detail}`
+        : 'Antigravity context window exceeded',
     }
   }
-
   if (RATE_LIMIT_RE.test(payload)) {
-    const rawDelay = extractPayloadField(payload, 'retryDelay')
-    const parsedDelay =
-      rawDelay !== undefined ? parseDurationSeconds(rawDelay) : undefined
-    const retryAfterSeconds =
-      parsedDelay !== undefined && parsedDelay > 0 ? parsedDelay : undefined
-    const suffix =
-      rawDelay !== undefined && retryAfterSeconds !== undefined
-        ? ` (retry in ${rawDelay})`
-        : ''
-    const baseMessage = RATE_LIMIT_429_RE.test(payload)
+    const delay = parseRetryDelay(payload, ['retryDelay'])
+    const base = RATE_LIMIT_429_RE.test(payload)
       ? 'Antigravity rate limit exceeded (429 RESOURCE_EXHAUSTED)'
       : OVERLOAD_RE.test(payload)
         ? 'Antigravity model is temporarily overloaded or at capacity'
@@ -494,39 +351,33 @@ export function classifyStepErrorPayload(
     return {
       kind: 'rate_limit',
       code: 'RATE_LIMIT',
-      message: `${baseMessage}${suffix}`,
-      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      message: `${base}${delay.raw ? ` (retry in ${delay.raw})` : ''}`,
+      ...(delay.seconds !== undefined ? { retryAfterSeconds: delay.seconds } : {}),
     }
   }
-
   if (PERMISSION_DENIED_RE.test(payload)) {
     const detail = extractErrorDetail(payload)
     return {
       kind: 'permission_denied',
       code: 'SERVER',
-      message:
-        detail !== undefined
-          ? `Antigravity permission denied (403 PERMISSION_DENIED): ${detail}`
-          : 'Antigravity permission denied (403 PERMISSION_DENIED)',
+      message: detail
+        ? `Antigravity permission denied (403 PERMISSION_DENIED): ${detail}`
+        : 'Antigravity permission denied (403 PERMISSION_DENIED)',
     }
   }
-
   if (NOT_FOUND_RE.test(payload)) {
-    if (reachedModel) {
-      return {
-        kind: 'transient_not_found',
-        code: 'SERVER',
-        message:
-          'Antigravity upstream stream returned 404 after reaching the model',
-      }
-    }
-    return {
-      kind: 'model_not_found',
-      code: 'UNKNOWN_MODEL',
-      message: 'Antigravity model is unavailable (404 NOT_FOUND)',
-    }
+    return reachedModel
+      ? {
+          kind: 'transient_not_found',
+          code: 'SERVER',
+          message: 'Antigravity upstream stream returned 404 after reaching the model',
+        }
+      : {
+          kind: 'model_not_found',
+          code: 'UNKNOWN_MODEL',
+          message: 'Antigravity model is unavailable (404 NOT_FOUND)',
+        }
   }
-
   if (INVALID_ARGUMENT_RE.test(payload)) {
     const detail = /Unable to process input image/i.test(payload)
       ? ': Unable to process input image'
@@ -537,28 +388,42 @@ export function classifyStepErrorPayload(
       message: `Antigravity rejected the request (400 INVALID_ARGUMENT)${detail}`,
     }
   }
-
   return undefined
 }
 
-function presentTables(db: DatabaseSync): Set<string> {
-  const rows = db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
+function withReadOnlyDb<T>(
+  dbPath: string,
+  fn: (db: DatabaseSync, tables: Set<string>) => T,
+): T | undefined {
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 50 })
+    const rows = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
+      )
+      .all() as Array<{ name?: unknown }>
+    const tables = new Set(
+      rows.map((r) => r.name).filter((n): n is string => typeof n === 'string'),
     )
-    .all() as Array<{ name?: unknown }>
-  const tables = new Set<string>()
-  for (const row of rows) {
-    if (typeof row.name === 'string') tables.add(row.name)
+    return fn(db, tables)
+  } catch {
+    return undefined
+  } finally {
+    db?.close()
   }
-  return tables
 }
 
-/**
- * Read both `gen_metadata` (`MAX(idx) + 1`, or `0`) and `steps` (`MAX(idx)`, or `-1`)
- * cursors in a single read-only SQLite open before starting a prompt segment.
- * Returns `null` when the session database path is invalid, symlinked, corrupt, or unreadable.
- */
+function readMaxIdx(db: DatabaseSync, table: 'gen_metadata' | 'steps'): number | null | 'invalid' {
+  const row = db.prepare(`SELECT MAX(idx) AS maxIdx FROM ${table}`).get() as
+    | { maxIdx?: unknown }
+    | undefined
+  if (row?.maxIdx === null || row?.maxIdx === undefined) return null
+  return typeof row.maxIdx === 'number' && Number.isSafeInteger(row.maxIdx)
+    ? row.maxIdx
+    : 'invalid'
+}
+
 export function readSessionCursors(
   home: string,
   sessionId: string,
@@ -566,54 +431,31 @@ export function readSessionCursors(
   const resolved = resolveSessionDbPath(home, sessionId)
   if (resolved.kind === 'missing') return { nextMetaIdx: 0, lastStepIdx: -1 }
   if (resolved.kind === 'invalid') return null
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 50 })
-    const tables = presentTables(db)
-    let nextMetaIdx = 0
-    if (tables.has('gen_metadata')) {
-      const row = db
-        .prepare('SELECT MAX(idx) AS maxIdx FROM gen_metadata')
-        .get() as { maxIdx?: unknown } | undefined
-      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
-        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
-          return null
-        const next = row.maxIdx + 1
-        if (!Number.isSafeInteger(next)) return null
-        nextMetaIdx = Math.max(0, next)
+  return (
+    withReadOnlyDb(resolved.dbPath, (db, tables) => {
+      let nextMetaIdx = 0
+      if (tables.has('gen_metadata')) {
+        const max = readMaxIdx(db, 'gen_metadata')
+        if (max === 'invalid') return null
+        if (max !== null) {
+          if (!Number.isSafeInteger(max + 1)) return null
+          nextMetaIdx = Math.max(0, max + 1)
+        }
       }
-    }
-    let lastStepIdx = -1
-    if (tables.has('steps')) {
-      const row = db
-        .prepare('SELECT MAX(idx) AS maxIdx FROM steps')
-        .get() as { maxIdx?: unknown } | undefined
-      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
-        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
-          return null
-        lastStepIdx = row.maxIdx
+      let lastStepIdx = -1
+      if (tables.has('steps')) {
+        const max = readMaxIdx(db, 'steps')
+        if (max === 'invalid') return null
+        if (max !== null) lastStepIdx = max
       }
-    }
-    return { nextMetaIdx, lastStepIdx }
-  } catch {
-    return null
-  } finally {
-    db?.close()
-  }
+      return { nextMetaIdx, lastStepIdx }
+    }) ?? null
+  )
 }
 
-function validMetaFloor(value: number | null | undefined): number | null {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-    ? value
-    : null
-}
+const validFloor = (v: number | null | undefined, min = 0): number | null =>
+  typeof v === 'number' && Number.isSafeInteger(v) && v >= min ? v : null
 
-/**
- * Read bounded context-window metadata and (optionally) terminal hidden API errors
- * from one session's SQLite database in a single read-only open.
- * Skips opening SQLite completely when `ifChangedSince` matches the current file stamp.
- * Strictly fail-closed: any SQLite error returns `undefined`.
- */
 export function readSessionTurnData(
   home: string,
   sessionId: string,
@@ -621,49 +463,31 @@ export function readSessionTurnData(
 ): SessionTurnData | undefined {
   const resolved = resolveSessionDbPath(home, sessionId)
   if (resolved.kind !== 'ok') return undefined
-  if (
-    options.ifChangedSince !== undefined &&
-    options.ifChangedSince === resolved.stamp
-  ) {
+  if (options.ifChangedSince === resolved.stamp)
     return { unchanged: true, stamp: resolved.stamp }
-  }
 
-  const metaFloor = validMetaFloor(options.metaFloorIdx)
-  const turnFloor = validMetaFloor(options.turnMetaFloorIdx)
-  const stepCursor =
-    typeof options.lastStepIdx === 'number' &&
-    Number.isSafeInteger(options.lastStepIdx) &&
-    options.lastStepIdx >= -1
-      ? options.lastStepIdx
-      : null
+  const metaFloor = validFloor(options.metaFloorIdx)
+  const turnFloor = validFloor(options.turnMetaFloorIdx)
+  const stepCursor = validFloor(options.lastStepIdx, -1)
   const limit =
     options.maxMetaRows === undefined
       ? DEFAULT_MAX_META_ROWS
       : Number.isSafeInteger(options.maxMetaRows) && options.maxMetaRows > 0
         ? options.maxMetaRows
         : 0
-
   const needMax = metaFloor !== null && limit > 0
   const needEst = turnFloor !== null && limit > 0
   const needSteps = options.checkStepsError === true && stepCursor !== null
-  if (!needMax && !needEst && !needSteps) {
-    return { stamp: resolved.stamp }
-  }
+  if (!needMax && !needEst && !needSteps) return { stamp: resolved.stamp }
 
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 50 })
-    const tables = presentTables(db)
-
+  return withReadOnlyDb(resolved.dbPath, (db, tables) => {
     let maxContextTokens: number | undefined
     let estimatedTokensUsed: number | undefined
     if ((needMax || needEst) && tables.has('gen_metadata')) {
-      const minFloor =
-        needMax && needEst
-          ? Math.min(metaFloor, turnFloor)
-          : needMax
-            ? metaFloor
-            : (turnFloor as number)
+      const minFloor = Math.min(
+        needMax ? metaFloor : Infinity,
+        needEst ? turnFloor : Infinity,
+      )
       const stmt = db.prepare(
         'SELECT idx, data FROM gen_metadata WHERE idx >= ? ORDER BY idx DESC LIMIT ?',
       )
@@ -673,25 +497,17 @@ export function readSessionTurnData(
       }>) {
         if (typeof row.idx !== 'number' || !(row.data instanceof Uint8Array))
           continue
-        const wantMaxHere =
-          needMax && maxContextTokens === undefined && row.idx >= metaFloor
-        const wantEstHere =
-          needEst &&
-          estimatedTokensUsed === undefined &&
-          row.idx >= (turnFloor as number)
-        if (!wantMaxHere && !wantEstHere) break
+        const wantMax = needMax && maxContextTokens === undefined && row.idx >= metaFloor
+        const wantEst = needEst && estimatedTokensUsed === undefined && row.idx >= turnFloor
+        if (!wantMax && !wantEst) break
         const meta = extractContextWindowMetadata(row.data)
-        if (meta === undefined) continue
-        if (wantMaxHere && meta.maxContextTokens !== undefined)
+        if (!meta) continue
+        if (wantMax && meta.maxContextTokens !== undefined)
           maxContextTokens = meta.maxContextTokens
-        if (wantEstHere && meta.estimatedTokensUsed !== undefined)
+        if (wantEst && meta.estimatedTokensUsed !== undefined)
           estimatedTokensUsed = meta.estimatedTokensUsed
-        if (
-          (!needMax || maxContextTokens !== undefined) &&
-          (!needEst || estimatedTokensUsed !== undefined)
-        ) {
+        if ((!needMax || maxContextTokens !== undefined) && (!needEst || estimatedTokensUsed !== undefined))
           break
-        }
       }
     }
 
@@ -705,9 +521,7 @@ export function readSessionTurnData(
       if (latest?.type === 17) {
         const reachedModel =
           db
-            .prepare(
-              'SELECT 1 FROM steps WHERE idx > ? AND step_type = 15 LIMIT 1',
-            )
+            .prepare('SELECT 1 FROM steps WHERE idx > ? AND step_type = 15 LIMIT 1')
             .get(stepCursor) !== undefined
         const text =
           latest.payload instanceof Uint8Array
@@ -725,9 +539,5 @@ export function readSessionTurnData(
       ...(estimatedTokensUsed !== undefined ? { estimatedTokensUsed } : {}),
       ...(hiddenError !== undefined ? { hiddenError } : {}),
     }
-  } catch {
-    return undefined
-  } finally {
-    db?.close()
-  }
+  })
 }
