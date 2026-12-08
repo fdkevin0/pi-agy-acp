@@ -15,7 +15,7 @@ import {
 } from './src/util.ts'
 
 const SUBCOMMANDS = ['status', 'quota', 'quota used', 'quota remaining', 'refresh', 'reset']
-const UNIT_SECS: Record<string, number> = { m: 60, h: 3600, d: 86400, w: 604800, daily: 86400, weekly: 604800 }
+const UNIT_SECS: Record<string, number> = { m: 60, h: 3600, d: 86400, w: 604800 }
 
 export interface FormattedNotice { text: string; level: 'info' | 'warning' | 'error' }
 export const bucketLabel = (b: QuotaBucket): string => b.window || b.name || b.id || 'quota'
@@ -45,7 +45,8 @@ function isUntouchedRollingReset(bucket: QuotaBucket, fraction: number | undefin
   const resetMs = Date.parse(bucket.resetTime)
   if (!Number.isFinite(resetMs)) return false
   const norm = bucket.window.trim().toLowerCase(), m = /^(\d+)([mhdw])$/.exec(norm)
-  const secs = UNIT_SECS[norm] ?? (m && Number(m[1]) > 0 ? Number(m[1]) * UNIT_SECS[m[2]!]! : undefined)
+  const secs = norm === 'daily' ? 86400 : norm === 'weekly' ? 604800
+    : m && Number(m[1]) > 0 ? Number(m[1]) * UNIT_SECS[m[2]!]! : undefined
   return secs !== undefined && Math.abs((resetMs - now) / 1000 - secs) <= 60
 }
 
