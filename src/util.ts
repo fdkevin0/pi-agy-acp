@@ -1,31 +1,18 @@
-/**
- * Small async primitives shared by the adapter: deferred values, an
- * unbounded event queue with abortable waits, and a keyed mutex.
- * @module pi-agy-acp/util
- */
-
 import { createHash, randomBytes } from 'node:crypto'
 import {
   chmodSync,
-  closeSync,
-  constants as fsConstants,
-  lstatSync,
-  openSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
-  type BigIntStats,
-  type Stats,
 } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
-/** Whether `value` is a non-null, non-array object. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** A promise with externally exposed settlement. */
 export interface Deferred<T> {
   promise: Promise<T>
   resolve(value: T): void
@@ -33,81 +20,50 @@ export interface Deferred<T> {
   settled: boolean
 }
 
-/**
- * Create a deferred value.
- * @returns the deferred handle.
- */
 export function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  // A rejection nobody awaits is expected when a parked call is abandoned.
+  const { promise, resolve, reject } = Promise.withResolvers<T>()
+  // Parked calls may be abandoned without anyone awaiting their rejection.
   promise.catch(() => undefined)
   const handle: Deferred<T> = {
     promise,
     settled: false,
     resolve: (value) => {
-      if (!handle.settled) {
-        handle.settled = true
-        resolve(value)
-      }
+      if (handle.settled) return
+      handle.settled = true
+      resolve(value)
     },
     reject: (error) => {
-      if (!handle.settled) {
-        handle.settled = true
-        reject(error)
-      }
+      if (handle.settled) return
+      handle.settled = true
+      reject(error)
     },
   }
   return handle
 }
 
-/** Unbounded FIFO with one consumer that can wait with a deadline or abort signal. */
 export class AsyncQueue<T> {
   private readonly items: T[] = []
   private waiter: (() => void) | undefined
 
-  /**
-   * Append one item.
-   * @param item - the queued value.
-   */
   push(item: T): void {
     this.items.push(item)
-    const waiter = this.waiter
+    const wake = this.waiter
     this.waiter = undefined
-    waiter?.()
+    wake?.()
   }
 
-  /** Number of queued items. */
   get size(): number {
     return this.items.length
   }
 
-  /**
-   * Inspect the head without removing it.
-   * @returns the head item.
-   */
   peek(): T | undefined {
     return this.items[0]
   }
 
-  /**
-   * Remove the head item.
-   * @returns the head item.
-   */
   shift(): T | undefined {
     return this.items.shift()
   }
 
-  /**
-   * Wait until an item is available.
-   * @param signal - aborts the wait.
-   * @param timeoutMs - resolve false after this delay.
-   * @returns whether an item is available.
-   */
   async wait(signal?: AbortSignal, timeoutMs?: number): Promise<boolean> {
     if (signal?.aborted === true) return false
     if (this.items.length > 0) return true
@@ -129,22 +85,12 @@ export class AsyncQueue<T> {
   }
 }
 
-/** Serializes async sections per key. */
 export class KeyedMutex {
   private readonly tails = new Map<string, Promise<void>>()
 
-  /**
-   * Acquire the lock for one key.
-   * @param key - lock key.
-   * @param signal - cancels waiting without bypassing earlier lock holders.
-   * @returns the release function.
-   */
   async acquire(key: string, signal?: AbortSignal): Promise<() => void> {
     const previous = this.tails.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const current = new Promise<void>((resolve) => {
-      release = resolve
-    })
+    const { promise: current, resolve: release } = Promise.withResolvers<void>()
     const tail = previous.then(() => current)
     this.tails.set(key, tail)
     void tail.then(() => {
@@ -161,11 +107,6 @@ export class KeyedMutex {
   }
 }
 
-/**
- * Stable short digest of a JSON-serializable value.
- * @param value - hashed value.
- * @returns hex digest prefix.
- */
 export function digest(value: unknown): string {
   return createHash('sha256')
     .update(JSON.stringify(value))
@@ -173,54 +114,20 @@ export function digest(value: unknown): string {
     .slice(0, 24)
 }
 
-/** Whether `target` is strictly contained inside `root`. */
-export function isPathContained(root: string, target: string): boolean {
-  const rel = relative(root, target)
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-/** `lstatSync` returning `undefined` for `ENOENT` and rethrowing other errors. */
-export function lstatOrMissing(path: string): Stats | undefined {
-  try {
-    return lstatSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
-    throw error
-  }
-}
-
-/** BigInt `lstatSync` returning `undefined` for `ENOENT` and rethrowing other errors. */
-export function lstatBigIntOrMissing(path: string): BigIntStats | undefined {
-  try {
-    return lstatSync(path, { bigint: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
-    throw error
-  }
-}
-
-/**
- * Atomically write a regular file in the target directory while rejecting
- * symlinked or non-regular destination paths.
- */
 export function atomicWriteFile(
   path: string,
   content: string | Uint8Array,
   options?: { mode?: number; ifChanged?: boolean },
 ): void {
-  const existing = lstatOrMissing(path)
+  const existing = statSync(path, { throwIfNoEntry: false })
   if (existing !== undefined) {
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new Error(
-        `Refusing to write to symlink or non-regular file: ${path}`,
-      )
-    }
+    if (!existing.isFile()) throw new Error(`Refusing to overwrite non-file: ${path}`)
     if (options?.ifChanged === true) {
-      if (typeof content === 'string') {
-        if (readFileSync(path, 'utf8') === content) return
-      } else if (Buffer.compare(readFileSync(path), content) === 0) {
-        return
-      }
+      const same =
+        typeof content === 'string'
+          ? readFileSync(path, 'utf8') === content
+          : Buffer.compare(readFileSync(path), content) === 0
+      if (same) return
     }
   }
   const tmpPath = join(
@@ -228,18 +135,8 @@ export function atomicWriteFile(
     `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
   )
   const mode = options?.mode
-  let fd: number | undefined
-  let created = false
   try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      mode ?? 0o666,
-    )
-    created = true
-    writeFileSync(fd, content)
-    closeSync(fd)
-    fd = undefined
+    writeFileSync(tmpPath, content, { flag: 'wx', mode: mode ?? 0o666 })
     if (mode !== undefined) {
       try {
         chmodSync(tmpPath, mode)
@@ -249,25 +146,15 @@ export function atomicWriteFile(
     }
     renameSync(tmpPath, path)
   } catch (error) {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd)
-      } catch {
-        // Ignore close errors during cleanup.
-      }
-    }
-    if (created) {
-      try {
-        unlinkSync(tmpPath)
-      } catch {
-        // Best-effort temp file cleanup.
-      }
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp file cleanup.
     }
     throw error
   }
 }
 
-/** Cancel one caller's wait without cancelling work shared with other callers. */
 export function abortable<T>(
   promise: Promise<T>,
   signal?: AbortSignal,

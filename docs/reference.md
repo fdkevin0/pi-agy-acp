@@ -27,8 +27,8 @@ directly without a loader.
 ### Status panel
 
 The panel reports the runtime as `idle`, `starting`, `ready`, or `error`.
-Viewing status never starts `agy`; before `agy` has been probed (by a turn,
-`/agy-acp refresh`, or plan discovery), it shows the isolated home and notes
+Viewing status never starts `agy`; before `agy` has been probed (by a turn or
+`/agy-acp refresh`), it shows the isolated home and notes
 that `agy` starts lazily. Models list their supported reasoning levels,
 including a fixed level where applicable.
 
@@ -83,11 +83,9 @@ percentage:
 Both panels display the email and subscription plan when known and omit
 unavailable fields:
 
-- **Plan:** If no plan is cached, the first `/agy-acp quota` query attempts
-  discovery using a temporary tool-less ACP session (stopped afterward if the
-  runtime was idle) without sending a model prompt. Failure does not block quota
-  display; use `/agy-acp reset` to retry discovery. Viewing status never probes
-  `agy`.
+- **Plan:** Populated from the `catalog.json` cache or live ACP discovery
+  (first turn or `/agy-acp refresh`). Viewing `/agy-acp status` or
+  `/agy-acp quota` never spawns an ACP process.
 - **Email:** Read from `agy` login logs. With the default `PI_AGY_HOME`, the
   extension also checks `ANTIGRAVITY_CLI_HOME`, `AGY_HOME`, and
   `~/.gemini/antigravity-cli`; a custom `PI_AGY_HOME` stays isolated. Cached
@@ -146,24 +144,21 @@ plugins. It stores the extension's `catalog.json`, `settings.json` (quota
 display preference), ACP logs, and `agy/` (isolated `agy` state, settings, and
 session databases).
 
-- **Cleanup:** Temporary session artifacts and old logs are removed on cold
-  startup and explicit resets (best-effort if locked). Clean idle-expired
-  sessions retain their database across idle front restarts so the next turn can
-  resume via `session/resume` without history replay, falling back automatically
-  to a fresh session rebuild if resume fails or history diverged. Current logs,
-  `catalog.json`, `settings.json`, and authentication files are retained. Use a
-  separate `PI_AGY_HOME` for each concurrently running Pi instance because
-  startup cleanup assumes exclusive directory ownership.
+- **Cleanup:** Temporary session artifacts and old logs are removed on startup,
+  idle expiry, and explicit resets (best-effort if locked); subsequent turns
+  rebuild cleanly from Pi's history. Current logs, `catalog.json`,
+  `settings.json`, and authentication files are retained. Use a separate
+  `PI_AGY_HOME` for each concurrently running Pi instance because startup
+  cleanup assumes exclusive directory ownership.
 - **Sign-in:** Sign in with `agy` before starting Pi, or run `agy acp --login`
   in headless, SSH, or terminal-only environments. Authentication and token
   refresh remain `agy`'s responsibility.
 - **OAuth sync:** With the default `PI_AGY_HOME` and file-backed auth, the
   extension atomically syncs `antigravity-oauth-token` from your normal `agy`
   directory (`ANTIGRAVITY_CLI_HOME`, `AGY_HOME`, or `~/.gemini/antigravity-cli`)
-  with `0600` permissions when the isolated copy is missing, empty, or older,
-  refusing symlinked paths. Sync failures warn rather than aborting startup. A
-  custom `PI_AGY_HOME` stays isolated and never copies tokens from default `agy`
-  directories.
+  with `0600` permissions when the isolated copy is missing, empty, or older.
+  Sync failures warn rather than aborting startup. A custom `PI_AGY_HOME` stays
+  isolated and never copies tokens from default `agy` directories.
 - **Global quota scope:** `agy usage` does not accept `--gemini-dir`, so
   quota queries always reflect the global `agy` CLI account. Do not commit or
   share `PI_AGY_HOME`.

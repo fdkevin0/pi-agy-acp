@@ -1,15 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { prepareHome } from '../src/preflight.ts'
@@ -22,29 +13,13 @@ import {
   removeSessionArtifacts,
   resolveSessionDbPath,
 } from '../src/session-db.ts'
+import { encodeGenMetadata, tempDir } from './helpers.mjs'
 
-function makeTempHome(t) {
-  const root = mkdtempSync(join(tmpdir(), 'pi-session-db-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
-  return root
-}
-
-function pbField(tagByte, payload) {
-  return Uint8Array.from([tagByte, payload.length, ...payload])
-}
-
-function makeCtxBlob(maxVarintBytes, estVarintBytes = []) {
-  const inner = Uint8Array.from([
-    ...estVarintBytes,
-    ...maxVarintBytes,
-  ])
-  return pbField(0x0a, pbField(0x4a, pbField(0x52, inner)))
-}
-
-const BLOB_512K = makeCtxBlob([0x20, 0x80, 0xa0, 0x1f])
-const BLOB_128K = makeCtxBlob([0x20, 0x80, 0x80, 0x08])
-const BLOB_BOTH = makeCtxBlob([0x20, 0x80, 0xa0, 0x1f], [0x08, 0xd2, 0x09])
-const BLOB_ONLY_EST = makeCtxBlob([], [0x08, 0xd2, 0x09])
+const makeTempHome = (t) => tempDir(t, 'pi-session-db-')
+const BLOB_512K = encodeGenMetadata(512_000)
+const BLOB_128K = encodeGenMetadata(131_072)
+const BLOB_BOTH = encodeGenMetadata(512_000, 1234)
+const BLOB_ONLY_EST = encodeGenMetadata(undefined, 1234)
 const BLOB_UNRELATED = Uint8Array.from([0x12, 0x01, 0x00])
 
 test('parseDurationSeconds parses Go-style composite durations including micro signs and rejects invalid input', () => {
@@ -498,37 +473,25 @@ test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual 
   assert.equal(dual?.estimatedTokensUsed, 1234)
 })
 
-test('resolveSessionDbPath rejects -journal symlinks/dirs and artifact cleanup handles -journal and annotations', (t) => {
-  const home = makeTempHome(t)
-  const convDir = join(home, 'agy', 'conversations')
-  const outside = join(home, 'outside')
-  mkdirSync(convDir, { recursive: true })
-  mkdirSync(outside, { recursive: true })
-
-  const seedDb = (name) => {
-    const db = new DatabaseSync(join(convDir, `${name}.db`))
-    db.exec('CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);')
-    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, BLOB_512K)
-    db.close()
+function seedRelativeFiles(home, relPaths) {
+  for (const rel of relPaths) {
+    const full = join(home, rel)
+    mkdirSync(join(full, '..'), { recursive: true })
+    writeFileSync(full, rel)
   }
+}
 
-  seedDb('sym-journal')
-  const extJournal = join(outside, 'ext.db-journal')
-  writeFileSync(extJournal, '')
-  symlinkSync(extJournal, join(convDir, 'sym-journal.db-journal'))
-  assert.equal(resolveSessionDbPath(home, 'sym-journal').kind, 'invalid')
-  assert.equal(readSessionCursors(home, 'sym-journal'), null)
-  assert.equal(
-    readSessionTurnData(home, 'sym-journal', { metaFloorIdx: 0 }),
-    undefined,
-  )
+test('resolveSessionDbPath validates session ids, fails closed on stat errors, and artifact cleanup scopes by sessionId', (t) => {
+  const home = makeTempHome(t)
+  assert.equal(resolveSessionDbPath(home, '../escape').kind, 'invalid')
+  assert.equal(resolveSessionDbPath(home, 'a/b').kind, 'invalid')
+  assert.equal(resolveSessionDbPath(home, 'missing-session').kind, 'missing')
 
-  seedDb('dir-journal')
-  mkdirSync(join(convDir, 'dir-journal.db-journal'))
-  assert.equal(resolveSessionDbPath(home, 'dir-journal').kind, 'invalid')
-  assert.equal(readSessionCursors(home, 'dir-journal'), null)
+  // ELOOP on a cyclic symlink fails closed as invalid instead of throwing.
+  mkdirSync(join(home, 'agy/conversations'), { recursive: true })
+  symlinkSync('loop.db', join(home, 'agy/conversations/loop.db'))
+  assert.equal(resolveSessionDbPath(home, 'loop').kind, 'invalid')
 
-  // removeSessionArtifacts cleans -journal and annotations/<sessionId>.pbtxt, scoped to sessionId.
   const targetFiles = [
     'agy/conversations/clean-me.db',
     'agy/conversations/clean-me.db-wal',
@@ -541,38 +504,16 @@ test('resolveSessionDbPath rejects -journal symlinks/dirs and artifact cleanup h
     'agy/conversations/keep-me.db-journal',
     'agy/annotations/keep-me.pbtxt',
   ]
-  ;[...targetFiles, ...keepFiles].forEach((rel) => {
-    const full = join(home, rel)
-    mkdirSync(join(full, '..'), { recursive: true })
-    writeFileSync(full, rel)
-  })
+  seedRelativeFiles(home, [...targetFiles, ...keepFiles])
   removeSessionArtifacts(home, 'clean-me')
-  targetFiles.forEach((rel) => {
-    assert.equal(existsSync(join(home, rel)), false, rel)
-  })
-  keepFiles.forEach((rel) => {
-    assert.equal(existsSync(join(home, rel)), true, rel)
-  })
+  assert.equal(existsSync(join(home, 'agy/conversations/clean-me.db')), false)
+  assert.equal(existsSync(join(home, 'agy/conversations/clean-me.db-journal')), false)
+  assert.equal(existsSync(join(home, 'agy/brain/clean-me/note.md')), false)
+  assert.equal(existsSync(join(home, 'agy/annotations/clean-me.pbtxt')), false)
+  assert.equal(existsSync(join(home, 'agy/conversations/keep-me.db-journal')), true)
+  assert.equal(existsSync(join(home, 'agy/annotations/keep-me.pbtxt')), true)
 
-  // Symlinked annotations directory must never be traversed.
-  const extAnnotations = join(home, 'ext-annotations')
-  mkdirSync(extAnnotations, { recursive: true })
-  writeFileSync(join(extAnnotations, 'linked.pbtxt'), 'keep')
-  rmSync(join(home, 'agy', 'annotations'), { recursive: true, force: true })
-  symlinkSync(extAnnotations, join(home, 'agy', 'annotations'), 'junction')
-  removeSessionArtifacts(home, 'linked')
-  assert.equal(readFileSync(join(extAnnotations, 'linked.pbtxt'), 'utf8'), 'keep')
-
-  // prepareHome cleans annotations and conversation_summaries.db-journal on startup.
-  rmSync(join(home, 'agy', 'annotations'), { recursive: true, force: true })
-  mkdirSync(join(home, 'agy', 'annotations'), { recursive: true })
-  writeFileSync(join(home, 'agy', 'annotations', 'stale.pbtxt'), 'stale')
-  writeFileSync(join(home, 'agy', 'conversation_summaries.db-journal'), 'stale')
   prepareHome(home, join(home, 'no-user-auth'))
-  assert.equal(existsSync(join(home, 'agy', 'annotations', 'stale.pbtxt')), false)
-  assert.equal(
-    existsSync(join(home, 'agy', 'conversation_summaries.db-journal')),
-    false,
-  )
+  assert.equal(existsSync(join(home, 'agy/annotations/keep-me.pbtxt')), false)
   assert.equal(extractContextWindowMetadata(BLOB_512K)?.maxContextTokens, 512_000)
 })

@@ -1,68 +1,61 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { AcpSpawner } from './acp-process.ts'
-import type { CommandOptions, CommandOutput, CommandRunner } from './preflight.ts'
+
+export interface CommandOutput {
+  code: number | null
+  stdout: string
+  stderr: string
+  abortedBy?: 'stderr' | 'maxStdout' | 'timeout' | 'signal'
+}
+
+export interface CommandOptions {
+  maxStdoutBytes?: number
+  abortOnStderr?: RegExp
+  signal?: AbortSignal
+}
+
+export type CommandRunner = (
+  argv: readonly string[],
+  timeoutMs: number,
+  options?: CommandOptions,
+) => Promise<CommandOutput>
 
 const DEFAULT_MAX_STDOUT_BYTES = 8 * 1024 * 1024
 const MAX_STDERR_TAIL_CHARS = 65_536
 const EXIT_DRAIN_MS = 250
 const SIGKILL_SETTLE_MS = 500
 
-const STRIPPED_AGY_ENV_KEYS = new Set([
+const STRIPPED_ENV = new Set([
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
   'GEMINI_HOME',
   'ELECTRON_RUN_AS_NODE',
   'CHROME_CRASHPAD_PIPE_NAME',
 ])
-const STRIPPED_AGY_ENV_KEYS_LOWER = new Set(
-  [...STRIPPED_AGY_ENV_KEYS].map((key) => key.toLowerCase()),
-)
-const FORCED_AGY_ENV_KEYS_LOWER = new Set([
-  'agy_cli_disable_auto_update',
-  'pythonunbuffered',
-])
-const AUTO_COMPACT_OVERRIDE_KEY = 'AGY_CLI_AUTO_COMPACT_OVERRIDE'
-const AUTO_COMPACT_OVERRIDE_KEY_LOWER = AUTO_COMPACT_OVERRIDE_KEY.toLowerCase()
+const FORCED_ENV = new Set(['AGY_CLI_DISABLE_AUTO_UPDATE', 'PYTHONUNBUFFERED'])
+const AUTO_COMPACT_KEY = 'AGY_CLI_AUTO_COMPACT_OVERRIDE'
 
-/** Build a sanitized environment for spawning `agy` subprocesses. */
 export function buildAgyEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
-  const caseInsensitive = platform === 'win32'
-  let hasAutoCompactOverride = false
+  const normalize = (k: string) => (platform === 'win32' ? k.toUpperCase() : k)
+  let hasAutoCompact = false
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue
-    if (caseInsensitive) {
-      const lower = key.toLowerCase()
-      if (
-        STRIPPED_AGY_ENV_KEYS_LOWER.has(lower) ||
-        FORCED_AGY_ENV_KEYS_LOWER.has(lower)
-      )
-        continue
-      if (lower === AUTO_COMPACT_OVERRIDE_KEY_LOWER) {
-        hasAutoCompactOverride = true
-      }
-    } else {
-      if (STRIPPED_AGY_ENV_KEYS.has(key)) continue
-      if (key === AUTO_COMPACT_OVERRIDE_KEY) {
-        hasAutoCompactOverride = true
-      }
-    }
+    const norm = normalize(key)
+    if (STRIPPED_ENV.has(norm) || FORCED_ENV.has(norm)) continue
+    if (norm === AUTO_COMPACT_KEY) hasAutoCompact = true
     env[key] = value
   }
   env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
   env.PYTHONUNBUFFERED = '1'
-  // Keep agy's internal auto-compaction at the highest valid threshold so Pi
-  // owns compaction unless the user explicitly sets AGY_CLI_AUTO_COMPACT_OVERRIDE.
-  if (!hasAutoCompactOverride) {
-    env[AUTO_COMPACT_OVERRIDE_KEY] = '100%'
-  }
+  // Keep agy's internal auto-compaction at 100% so Pi owns compaction unless explicitly overridden.
+  if (!hasAutoCompact) env[AUTO_COMPACT_KEY] = '100%'
   return env
 }
 
-/** Scrub bearer tokens, Google API/OAuth tokens, secret params, and Google OAuth URL queries from stderr. */
 export function redactStderr(text: string): string {
   return text
     .replace(
@@ -78,7 +71,6 @@ export function redactStderr(text: string): string {
     )
 }
 
-/** Optional boundary seams for deterministic process-tree termination tests. */
 export interface TerminateProcessOptions {
   platform?: NodeJS.Platform
   spawnTaskkill?: (
@@ -89,57 +81,40 @@ export interface TerminateProcessOptions {
   killGroup?: (pid: number, signal: NodeJS.Signals) => void
 }
 
-/** Terminate a spawned process and its process tree on Unix (`-pid`) and Windows (`taskkill /T /F /PID`). */
 export function terminateProcessTree(
   child: Pick<ChildProcess, 'pid' | 'kill'>,
   signal: NodeJS.Signals,
   options: TerminateProcessOptions = {},
 ): void {
   const platform = options.platform ?? process.platform
-  if (platform === 'win32') {
-    if (child.pid !== undefined) {
-      try {
-        const spawnFn =
-          options.spawnTaskkill ??
-          ((command, args, spawnOptions) =>
-            spawn(command, [...args], spawnOptions))
-        const killer = spawnFn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
-          stdio: 'ignore',
-          windowsHide: true,
-        })
-        killer.unref()
-        killer.once('error', () => {
-          try {
-            child.kill(signal)
-          } catch {
-            // Process already exited.
-          }
-        })
-        return
-      } catch {
-        // Fall back to signaling the direct child if spawning taskkill fails synchronously.
-      }
-    }
+  const killDirect = () => {
     try {
       child.kill(signal)
     } catch {
       // Process already exited.
     }
-    return
   }
-  if (child.pid !== undefined) {
+  if (child.pid === undefined) return killDirect()
+  if (platform === 'win32') {
     try {
-      const killFn = options.killGroup ?? process.kill
-      killFn(-child.pid, signal)
+      const spawnFn =
+        options.spawnTaskkill ??
+        ((cmd, args, opts) => spawn(cmd, [...args], opts))
+      const killer = spawnFn('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      killer.unref()
+      killer.once('error', killDirect)
       return
     } catch {
-      // Fall back to signaling the direct child if process-group signaling fails.
+      return killDirect()
     }
   }
   try {
-    child.kill(signal)
+    ;(options.killGroup ?? process.kill)(-child.pid, signal)
   } catch {
-    // Process already exited.
+    killDirect()
   }
 }
 
@@ -174,7 +149,7 @@ export const spawnAcp: AcpSpawner = (argv, cwd) => {
       const timer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null)
           terminateProcessTree(child, 'SIGKILL')
-      }, 5000)
+      }, 5_000)
       timer.unref()
       void exited.then(() => clearTimeout(timer))
     },
@@ -182,9 +157,9 @@ export const spawnAcp: AcpSpawner = (argv, cwd) => {
 }
 
 export const runCommand: CommandRunner = (
-  argv: readonly string[],
-  timeoutMs: number,
-  options?: CommandOptions,
+  argv,
+  timeoutMs,
+  options,
 ): Promise<CommandOutput> =>
   new Promise((resolve) => {
     if (options?.signal?.aborted) {
@@ -203,31 +178,34 @@ export const runCommand: CommandRunner = (
       detached: process.platform !== 'win32',
     })
     const stdoutChunks: Buffer[] = []
+    const timers: ReturnType<typeof setTimeout>[] = []
+    const after = (ms: number, fn: () => void) => {
+      const t = setTimeout(fn, ms)
+      t.unref()
+      timers.push(t)
+    }
     let stdoutBytes = 0
     let stderr = ''
     let settled = false
+    let exitDrainScheduled = false
     let abortedBy: CommandOutput['abortedBy']
-    let killTimer: ReturnType<typeof setTimeout> | undefined
-    let settleTimer: ReturnType<typeof setTimeout> | undefined
-    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined
 
     const finish = (code: number | null, errorMessage?: string): void => {
       if (settled) return
       settled = true
-      clearTimeout(timeoutTimer)
-      if (killTimer !== undefined) clearTimeout(killTimer)
-      if (settleTimer !== undefined) clearTimeout(settleTimer)
-      if (exitDrainTimer !== undefined) clearTimeout(exitDrainTimer)
+      for (const t of timers) clearTimeout(t)
       options?.signal?.removeEventListener('abort', onSignalAbort)
-      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
-      let finalStderr = redactStderr(stderr || errorMessage || '')
-      if (abortedBy === 'timeout' && finalStderr.trim().length === 0) {
-        finalStderr = 'command timed out'
-      } else if (abortedBy === 'maxStdout' && finalStderr.trim().length === 0) {
-        finalStderr = `stdout exceeded ${maxStdoutBytes} bytes`
-      } else if (abortedBy === 'signal' && finalStderr.trim().length === 0) {
-        finalStderr = 'command aborted'
+      const fallback: Record<NonNullable<CommandOutput['abortedBy']>, string> = {
+        timeout: 'command timed out',
+        maxStdout: `stdout exceeded ${maxStdoutBytes} bytes`,
+        signal: 'command aborted',
+        stderr: '',
       }
+      const redacted = redactStderr(stderr || errorMessage || '')
+      const finalStderr =
+        redacted.trim().length === 0 && abortedBy !== undefined
+          ? fallback[abortedBy]
+          : redacted
       resolve({
         code:
           abortedBy !== undefined
@@ -235,7 +213,7 @@ export const runCommand: CommandRunner = (
               ? code
               : -1
             : (code ?? -1),
-        stdout,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: finalStderr,
         ...(abortedBy !== undefined ? { abortedBy } : {}),
       })
@@ -247,30 +225,21 @@ export const runCommand: CommandRunner = (
       child.stdout.destroy()
       child.stderr.destroy()
       terminateProcessTree(child, 'SIGTERM')
-      killTimer = setTimeout(() => {
+      after(1_000, () => {
         if (settled) return
         terminateProcessTree(child, 'SIGKILL')
-        settleTimer = setTimeout(() => {
-          finish(child.exitCode)
-        }, SIGKILL_SETTLE_MS)
-        settleTimer.unref()
-      }, 1000)
-      killTimer.unref()
+        after(SIGKILL_SETTLE_MS, () => finish(child.exitCode))
+      })
     }
 
-    const onSignalAbort = (): void => abort('signal')
+    const onSignalAbort = () => abort('signal')
     options?.signal?.addEventListener('abort', onSignalAbort, { once: true })
-
-    const timeoutTimer = setTimeout(() => abort('timeout'), timeoutMs)
-    timeoutTimer.unref()
+    after(timeoutMs, () => abort('timeout'))
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (abortedBy !== undefined) return
       stdoutBytes += chunk.length
-      if (stdoutBytes > maxStdoutBytes) {
-        abort('maxStdout')
-        return
-      }
+      if (stdoutBytes > maxStdoutBytes) return abort('maxStdout')
       stdoutChunks.push(chunk)
     })
 
@@ -278,27 +247,20 @@ export const runCommand: CommandRunner = (
     child.stderr.on('data', (chunk: string) => {
       const combined = stderr + chunk
       stderr = combined.slice(-MAX_STDERR_TAIL_CHARS)
-      if (abortedBy === undefined && options?.abortOnStderr?.test(combined)) {
+      if (abortedBy === undefined && options?.abortOnStderr?.test(combined))
         abort('stderr')
-      }
     })
 
-    child.once('error', (error) => {
-      finish(-1, error.message)
-    })
-
+    child.once('error', (error) => finish(-1, error.message))
     child.once('exit', (code) => {
-      if (settled || exitDrainTimer !== undefined) return
-      // Prevent detached grandchildren inheriting stdio pipes from hanging runCommand indefinitely.
-      exitDrainTimer = setTimeout(() => {
+      if (settled || exitDrainScheduled) return
+      exitDrainScheduled = true
+      // Prevent detached grandchildren inheriting stdio pipes from hanging runCommand.
+      after(EXIT_DRAIN_MS, () => {
         child.stdout.destroy()
         child.stderr.destroy()
         finish(code)
-      }, EXIT_DRAIN_MS)
-      exitDrainTimer.unref()
+      })
     })
-
-    child.once('close', (code) => {
-      finish(code)
-    })
+    child.once('close', (code) => finish(code))
   })

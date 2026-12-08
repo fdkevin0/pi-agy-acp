@@ -21,7 +21,6 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 | --- | --- |
 | `initialize` | 120 s |
 | `session/new` | 120 s |
-| `session/resume` | 120 s |
 | `session/set_config_option` | 60 s |
 | `session/close` | 15 s |
 | `session/prompt` | None (bounded by turn/abort lifecycle) |
@@ -41,10 +40,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   `openingPrompts()` sends the instructions first as one or more prelude prompts
   (asking for `OK` with no bound turn, while still inspecting SQLite hidden
   errors and marking the conversation `needsRebuild` on abort/failure) so
-  `<pi_history>` and the live input stay intact in the final prompt. On resumed
-  turns (`session/resume`), oversized `<harness_tool_instructions>` combined
-  with live input likewise split into prelude prompt(s) so resumed inputs stay
-  under `agy`'s single-input cap.
+  `<pi_history>` and the live input stay intact in the final prompt.
 - If the single newest history item is an oversized tool result and remaining
   budget exceeds 1,024 bytes, it is head-truncated on UTF-8 code-point
   boundaries. Historical images render as `[image]`; trailing user images and
@@ -71,24 +67,20 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   abandons the old turn, clears `reportedToolCalls`, and opens a continuation
   prompt without executing zombie queued calls.
 - Long-running tools time out into relay mode after `relayAfterMs` (85 s),
-  marking the call `waiting` and instructing the model to poll via
+  marking the call relayed and instructing the model to poll via
   `pi_await_result`:
-  - While any relay is `waiting`, streamed text/thought chunks buffer up to
+  - While any call is relayed, streamed text/thought chunks buffer up to
     65,536 chars (`MAX_RELAY_BUFFER_CHARS`).
-  - If the model moves on to a new tool call or another awaited result,
-    `waiting` relays become `unawaited`, buffered output flushes in order, and
-    the next delivered tool result carries deferred suffixes plus a one-time
-    `<harness_relay_update>` hint (`notified`).
-  - Completing (`end_turn`/`max_tokens`) while `waiting` fails with
-    `PROVIDER_ERROR`; completing with only `unawaited`/`notified` entries appends
-    an unretrieved-result note and finishes normally.
+  - When `pi_await_result` resumes the call, a result is delivered, or a new
+    tool call parks, buffered output flushes in chronological order.
+  - Completing (`end_turn`/`max_tokens`) while any call is still relayed fails
+    with `PROVIDER_ERROR`.
   - `ToolCallEntry.delivery` (`idle` | `waiting` | `delivered`) inside
     `AcpTurn.calls` guards against concurrent or duplicate `pi_await_result`
     calls.
   - The MCP bridge passes a synchronous `commit(finalize)` callback into
-    `handleCall` so `deliverCallResult()` mutates `ToolCallEntry.delivery`,
-    relay state, and deferred suffixes only while the SSE stream is still
-    writable and unaborted.
+    `handleCall` so `AcpTurn` mutates `ToolCallEntry.delivery`, relay state, and
+    deferred suffixes only while the SSE stream is still writable and unaborted.
 - `max_tokens` auto-continues up to `longDecodeContinuations` (3) when not
   relaying, resetting per-segment usage counters. Transient `agy` retry and
   output-limit notices (`src/turn.ts`) are buffered across chunk boundaries,
@@ -112,14 +104,9 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   cached models match the current binary fingerprint. Loading a cache with a
   mismatched fingerprint drops cached `contextWindows` while keeping models
   visible until re-probed without advancing the persisted fingerprint.
-- `reconcileBinaryFingerprint()` runs during `warmup()` and `runPreflight()`:
-  when the binary fingerprint changes and either no ACP process is alive or the
-  front is idle and can restart, it invalidates `preflight` and
-  `resumableSessions`, detaches any stale process, closes the bridge, removes
-  stale session artifacts, and marks idle conversations `needsRebuild` before
-  probing the new binary. If an ACP process is already alive and active turns or
-  streams prevent a restart, invalidation is deferred so `status()` metadata and
-  session working directories stay intact until the front can restart cleanly.
+- `catalog.syncBinaryFingerprint()` runs during startup, `warmup()`, and
+  `runPreflight()` to clear cached `contextWindows` and mark the catalog stale
+  when the on-disk `agy` binary changes.
 - Concurrent refreshes share a single discovery session; `/agy-acp refresh`
   (`force: true`) bypasses the cache. Standalone discovery tears down an
   ephemeral front process, bridge, and sweeper afterward unless a concurrent
@@ -132,35 +119,21 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   conversation stores its live binding in an atomic `LiveSession` object
   (`sessionId`, `tenantKey`, `process`) so a conversation is either bound to one
   complete session or cleanly unbound (MCP bearer secrets and advertised tool
-  snapshots live exclusively on `TenantBinding`). `capacityMutex` enforces
+  snapshots live exclusively on `TenantBinding`). The capacity lock enforces
   `maxLiveSessions` (16), evicting the oldest idle conversation first and
   failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to avoid parent/subagent
   deadlocks. Requests without a `sessionId` use ephemeral `anon-*` keys torn
   down immediately after each idle step.
-- **Idle sweeper and `session/resume`:** Runs every 60 s (`.unref()`) with a
-  monotonic delta capped at 120 s per tick for sleep resilience. Idle
-  conversations expire after `idleSessionTtlMs` (30 min): `sweep()` serializes
-  eviction per conversation key under `mutex`, awaiting `session/close` before
-  parking clean, named conversations into a bounded `resumableSessions` map
-  (`maxLiveSessions * 2`, LRU-evicted with artifact cleanup) and removing the
-  live conversation entry inside the lock so an incoming `stream()` cannot race
-  `session/resume` against an in-flight `session/close`. Conversations marked
-  `needsRebuild` or ephemeral `anon-*` sessions delete their artifacts
-  immediately. Once no live sessions or in-flight streams remain and the front
-  has been idle past `idleSessionTtlMs`, the sweeper stops the ACP process, MCP
-  bridge, and itself (waiting for evicted sessions to close first). On an idle
-  front restart (`prepareHome(..., { cleanArtifacts: false })`), retained DBs
-  survive; `stream()` checks `resumableSessions` before computing a rebuild
-  plan, and when the next turn arrives with an intact system prompt and history
-  prefix, the runtime calls `session/resume` with a fresh MCP tenant, re-applies
-  model/effort via `select()`, and sends only the delta input. Any
-  `JsonRpcRemoteError` from `session/resume` (including `-32603` and `-32002`)
-  or history divergence cleans the dormant DB and falls back to `session/new` +
-  `replayPrompt()`. Unknown-session `-32002` errors from
+- **Idle sweeper:** Runs every 60 s (`.unref()`) with a monotonic delta capped
+  at 120 s per tick for sleep resilience. Idle conversations expire after
+  `idleSessionTtlMs` (30 min): `sweep()` serializes eviction per conversation
+  key under `mutex`, closing the ACP session and removing its artifacts; a
+  subsequent request cleanly rebuilds from Pi's authoritative history via
+  `session/new` + `openingPrompts()`. Once no live sessions or in-flight streams
+  remain and the front has been idle past `idleSessionTtlMs`, the sweeper stops
+  the ACP process, MCP bridge, and itself. Unknown-session `-32002` errors from
   `session/set_config_option` or `session/prompt` mark the conversation
-  `needsRebuild` so the next turn rebuilds cleanly. Explicit teardown
-  (`resetConversations()`, `dispose()`, binary upgrade, LRU eviction) deletes
-  dormant DBs immediately.
+  `needsRebuild` so the next turn rebuilds cleanly.
 - **Pi lifecycle resets:** Compaction, tree navigation, and `session_start`
   (`new`, `resume`, `fork`) perform a light reset (closing conversation sessions
   and artifacts while keeping the ACP process, bridge, and caches).
@@ -247,12 +220,9 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 ### Read-only SQLite inspection (`src/session-db.ts`)
 
 - Uses `node:sqlite` (`DatabaseSync`, `readOnly: true`, `timeout: 50`).
-- Validates `sessionId` (`[A-Za-z0-9._-]+`), verifies `realpath` containment
-  within `<PI_AGY_HOME>/agy/conversations`, and rejects symlinks or non-regular
-  files across `.db`, `.db-wal`, `.db-shm`, and `.db-journal`.
-- Gates streaming reads with cached context window / positive `usage_update`
-  checks and `(mtimeNs, size)` stamps across `.db`, `.db-wal`, and
-  `.db-journal`. `gen_metadata.data` remains the authoritative per-model
+- Validates `sessionId` (`[A-Za-z0-9._-]+`, rejecting path traversal) and gates
+  streaming reads with cached context window / positive `usage_update` checks
+  and `(mtimeNs, size)` stamps across `.db`, `.db-wal`, and `.db-journal`. `gen_metadata.data` remains the authoritative per-model
   `max_context_tokens` source in `agy` 1.5.23 because `usage_update.size` still
   reports a fixed `1048576` rather than per-model limits. `gen_metadata` scans
   are bounded (`LIMIT 64`) and advance `metaFloorIdx` on mid-session model
@@ -282,7 +252,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   - `404` / `NOT_FOUND` → `SERVER` if the model was reached, else
     `UNKNOWN_MODEL`
 - Scoped artifact cleanup removes `conversations/<id>.db*`, `brain/<id>`, and
-  `annotations/<id>.pbtxt` without traversing symlinks.
+  `annotations/<id>.pbtxt`.
 
 ### Usage and `totalTokens` priority
 
@@ -320,11 +290,11 @@ tool-heavy or continued turns:
   fail-closed ambiguity rejection), leaving `src/format.ts` focused on TUI
   notice formatting.
 - **Account email scan (`src/quota.ts`):** Checks `cli.log` plus the newest 10
-  contained `log/cli-*.log` and `log/acp-server-*.log` files (newest-first,
-  realpath-deduplicated), reading the tail 64 KiB first and falling back to the
-  head 64 KiB when larger, cached for 10 s by path stat signatures.
+  `log/cli-*.log` and `log/acp-server-*.log` files (newest-first, deduplicated),
+  reading the tail 64 KiB first and falling back to the head 64 KiB when larger,
+  cached for 10 s by path stat signatures.
 - **Warning keys, UI freshness, and unified `RuntimeState` (`index.ts`):**
-  Visual status clearing (`clearStatusDisplay`) is decoupled from invalidating
+  Visual status clearing (`clearStatus`) is decoupled from invalidating
   pending async UI work (`invalidatePendingUi`), so intra-provider
   `model_select` retargets an in-flight settled check while discarding stale
   `session_start` or command updates. Low-quota warning keys include group,
