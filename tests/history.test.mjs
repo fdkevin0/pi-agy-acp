@@ -16,6 +16,8 @@ import {
 } from '../src/mcp-bridge.ts'
 import { digest } from '../src/util.ts'
 
+const joinText = (blocks) => blocks.filter((b) => b.type === 'text').map((b) => b.text).join('')
+
 test('splitSystem extracts leading system messages and keeps mid-conversation system updates in history', () => {
   const split = splitSystem({
     model: 'gemini-4-argon',
@@ -37,7 +39,7 @@ test('replayPrompt keeps newest history within budget, truncates oversized newes
     { role: 'user', content: [{ type: 'text', text: 'recent-user' }] },
   ]
   const blocks = replayPrompt(history, [], { maxHistoryBytes: 450 })
-  const text = blocks.map((b) => (b.type === 'text' ? b.text : '')).join('')
+  const text = joinText(blocks)
   assert.match(text, /Earlier 1 history messages omitted/)
   assert.match(text, /recent-user/)
   assert.match(text, new RegExp(EMPTY_INPUT_CONTINUATION))
@@ -50,7 +52,7 @@ test('replayPrompt keeps newest history within budget, truncates oversized newes
     },
   ]
   const truncated = replayPrompt(bigTool, [], { maxHistoryBytes: 1800 })
-  const joined = truncated.map((b) => (b.type === 'text' ? b.text : '')).join('')
+  const joined = joinText(truncated)
   assert.match(joined, /tool result truncated to fit the context replay budget/)
   assert.equal(joined.includes('\uFFFD'), false)
 })
@@ -63,7 +65,7 @@ test('openingPrompts splits oversized instructions into prelude prompts instead 
   assert.equal(prompts.length, 2)
   assert.match(prompts[0][0].text, /<system_instructions>/)
   assert.match(prompts[0][0].text, /Reply with only OK/)
-  const finalText = prompts[1].map((b) => (b.type === 'text' ? b.text : '')).join('')
+  const finalText = joinText(prompts[1])
   assert.match(finalText, /remember-me/)
   assert.match(finalText, /now/)
 

@@ -1380,7 +1380,7 @@ export class AntigravityRuntime {
     await this.bridge.close()
   }
 
-  private sweep(): Promise<void> {
+  sweep(): Promise<void> {
     const ttl = this.host.config.idleSessionTtlMs
     const now = this.monotonicNow()
     const slice = Math.min(Math.max(0, now - this.lastSweepAtMs), SWEEP_INTERVAL_MS * 2)

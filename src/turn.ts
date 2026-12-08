@@ -145,6 +145,7 @@ export class AcpTurn {
   private readonly relayBuffer: Array<Extract<TurnEvent, { kind: 'text' | 'thought' }>> = []
   private relayBufferChars = 0
   private noticeHold = ''
+  private awaitingRetryFooter = false
   private nextCall = 0
   private readonly turnTag: string
 
@@ -380,8 +381,24 @@ export class AcpTurn {
     } else if (update.sessionUpdate === 'agent_thought_chunk') {
       const held = this.recoverNoticeHold()
       if (held) this.emitOrBuffer({ kind: 'text', text: held })
-      if (text) this.emitOrBuffer({ kind: 'thought', text })
+      if (text) {
+        this.awaitingRetryFooter = false
+        this.emitOrBuffer({ kind: 'thought', text })
+      }
     }
+  }
+
+  private recordDroppedNotice(raw: string): void {
+    const text = normalizeNotice(raw)
+    const footer = parseFooter(text)
+    const stripped = footer ? text.slice(0, footer.start).trim() : text
+    if (!stripped && footer?.kind === 'positive') {
+      if (!this.awaitingRetryFooter) this.retryNotices++
+      this.awaitingRetryFooter = false
+      return
+    }
+    this.retryNotices++
+    this.awaitingRetryFooter = !TRANSPORT_RETRY_RE.test(raw) && !footer
   }
 
   private consumeMessage(text: string): void {
@@ -394,15 +411,16 @@ export class AcpTurn {
         return
       }
       if (kind === 'drop') {
-        this.retryNotices++
+        this.recordDroppedNotice(remaining)
         return
       }
       const lead = LEADING_RETRY_RE.exec(remaining)
       if (lead && classifyAgentRetryNotice(lead[1]!) === 'drop') {
-        this.retryNotices++
+        this.recordDroppedNotice(lead[1]!)
         remaining = lead[2]!
         continue
       }
+      this.awaitingRetryFooter = false
       this.emitOrBuffer({ kind: 'text', text: remaining })
       return
     }
@@ -413,9 +431,10 @@ export class AcpTurn {
     if (!held) return ''
     this.noticeHold = ''
     if (classifyAgentRetryNotice(held) === 'drop') {
-      this.retryNotices++
+      this.recordDroppedNotice(held)
       return ''
     }
+    this.awaitingRetryFooter = false
     return held
   }
 
@@ -586,7 +605,47 @@ export async function* pumpStep(
   const cancel = () => turn.abandon('The harness cancelled this request.')
   signal?.addEventListener('abort', cancel, { once: true })
   if (signal?.aborted) cancel()
+  const chunks = stepChunks(turn, host, signal)
+  try {
+    // Guard every yielded chunk so abort/failure takes precedence over queued chunks.
+    for (;;) {
+      const pre = turn.guard(signal)
+      if (pre) {
+        host.cancel()
+        yield pre
+        return
+      }
+      const next = await chunks.next()
+      const post = turn.guard(signal)
+      if (post) {
+        host.cancel()
+        yield post
+        return
+      }
+      if (next.done) return
+      const aborted = next.value.type === 'finish' && next.value.reason.kind === 'aborted'
+      if (aborted) host.cancel()
+      yield next.value
+      if (aborted) return
+    }
+  } catch (error) {
+    turn.fail(error instanceof Error ? error : new Error(String(error)))
+    const interrupted = turn.guard(signal)
+    if (interrupted) {
+      host.cancel()
+      yield interrupted
+    }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    await chunks.return(undefined)
+  }
+}
 
+async function* stepChunks(
+  turn: AcpTurn,
+  host: PumpHost,
+  signal: AbortSignal | undefined,
+): AsyncGenerator<StreamChunk> {
   let index = 0
   let open: { index: number; type: 'text' | 'reasoning'; text: string } | undefined
   const close = function* (): Generator<StreamChunk> {
@@ -610,110 +669,83 @@ export async function* pumpStep(
       : { type: 'reasoning-delta', index: open.index, text }
   }
 
-  try {
-    for (;;) {
-      const pre = turn.guard(signal)
-      if (pre) {
-        host.cancel()
-        yield pre
-        return
-      }
-      await turn.events.wait(signal)
-      const post = turn.guard(signal)
-      if (post) {
-        host.cancel()
-        yield post
-        return
-      }
-      if (!turn.isRelaying && turn.events.peek()?.kind !== 'text') {
-        const held = turn.recoverNoticeHold()
-        if (held) {
-          turn.produced = true
-          yield* append('text', held)
-        }
-      }
-      const event = turn.events.shift()!
-      if (event.kind === 'thought') {
-        yield* append('reasoning', event.text)
-      } else if (event.kind === 'text') {
+  for (;;) {
+    await turn.events.wait(signal)
+    if (turn.guard(signal)) return
+    if (!turn.isRelaying && turn.events.peek()?.kind !== 'text') {
+      const held = turn.recoverNoticeHold()
+      if (held) {
         turn.produced = true
-        yield* append('text', event.text)
-      } else if (event.kind === 'park') {
-        turn.produced = true
-        yield* close()
-        const batch: ParkedCall[] = [event.call]
-        while (await turn.events.wait(signal, host.parkSettleMs)) {
-          if (turn.events.peek()?.kind !== 'park') break
-          batch.push((turn.events.shift() as Extract<TurnEvent, { kind: 'park' }>).call)
-        }
-        const parkedAbort = turn.guard(signal)
-        if (parkedAbort) {
-          host.cancel()
-          yield parkedAbort
-          return
-        }
-        for (const call of batch) {
-          const blockIndex = index++
-          turn.markPending(call.id)
-          yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' }
-          yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: call.name, argumentsDelta: call.argumentsJson }
-          yield {
-            type: 'block-end',
-            index: blockIndex,
-            block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.argumentsJson },
-          }
-        }
-        turn.toolSteps++
-        turn.segmentToolSteps++
-        yield { type: 'finish', reason: { kind: 'tool-calls' } }
-        return
-      } else if (event.kind === 'done') {
-        turn.usage = accumulateRawUsage(turn.usage, event.result.usage)
-        const stop = event.result.stopReason
-        if (stop === 'max_tokens' && !turn.isRelaying && turn.continuations < host.maxContinuations) {
-          turn.continuations++
-          turn.segmentToolSteps = 0
-          turn.contextTokens = undefined
-          turn.estimatedContextTokens = undefined
-          turn.bindPrompt(host.continuePrompt())
-          continue
-        }
-        const prematureRelay = (stop === 'end_turn' || stop === 'max_tokens') && turn.isRelaying
-        yield* close()
-        const segmentCalls =
-          event.result.usage !== undefined ? turn.segmentToolSteps + 1 : turn.toolSteps + turn.continuations + 1
-        const usage = toTokenUsage(turn.usage, segmentCalls, {
-          contextTokens: turn.contextTokens,
-          estimatedContextTokens: turn.estimatedContextTokens,
-          lastSegmentUsage: event.result.usage ?? turn.usage,
-        })
-        if (usage) yield { type: 'usage', usage }
-        if (prematureRelay) {
-          throw new LlmError(
-            'Antigravity ended the turn before retrieving relayed tool result(s)',
-            'PROVIDER_ERROR',
-          )
-        }
-        if (stop === 'end_turn' && !turn.produced) {
-          throw new LlmError('Antigravity ended the turn without visible output', 'EMPTY_RESPONSE')
-        }
-        turn.complete()
-        yield finishForStop(stop)
-        return
-      } else if (event.kind === 'error') {
-        turn.fail(event.error)
-        turn.guard(signal)
-        return
+        yield* append('text', held)
       }
     }
-  } catch (error) {
-    turn.fail(error instanceof Error ? error : new Error(String(error)))
-    const interrupted = turn.guard(signal)
-    if (interrupted) {
-      host.cancel()
-      yield interrupted
+    const event = turn.events.shift()!
+    if (event.kind === 'thought') {
+      yield* append('reasoning', event.text)
+    } else if (event.kind === 'text') {
+      turn.produced = true
+      yield* append('text', event.text)
+    } else if (event.kind === 'park') {
+      turn.produced = true
+      yield* close()
+      const batch: ParkedCall[] = [event.call]
+      while (await turn.events.wait(signal, host.parkSettleMs)) {
+        if (turn.events.peek()?.kind !== 'park') break
+        batch.push((turn.events.shift() as Extract<TurnEvent, { kind: 'park' }>).call)
+      }
+      if (turn.guard(signal)) return
+      for (const call of batch) {
+        const blockIndex = index++
+        turn.markPending(call.id)
+        yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: call.name, argumentsDelta: call.argumentsJson }
+        yield {
+          type: 'block-end',
+          index: blockIndex,
+          block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.argumentsJson },
+        }
+      }
+      turn.toolSteps++
+      turn.segmentToolSteps++
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      return
+    } else if (event.kind === 'done') {
+      turn.usage = accumulateRawUsage(turn.usage, event.result.usage)
+      const stop = event.result.stopReason
+      if (stop === 'max_tokens' && !turn.isRelaying && turn.continuations < host.maxContinuations) {
+        turn.continuations++
+        turn.segmentToolSteps = 0
+        turn.contextTokens = undefined
+        turn.estimatedContextTokens = undefined
+        turn.bindPrompt(host.continuePrompt())
+        continue
+      }
+      const prematureRelay = (stop === 'end_turn' || stop === 'max_tokens') && turn.isRelaying
+      yield* close()
+      const segmentCalls =
+        event.result.usage !== undefined ? turn.segmentToolSteps + 1 : turn.toolSteps + turn.continuations + 1
+      const usage = toTokenUsage(turn.usage, segmentCalls, {
+        contextTokens: turn.contextTokens,
+        estimatedContextTokens: turn.estimatedContextTokens,
+        lastSegmentUsage: event.result.usage ?? turn.usage,
+      })
+      if (usage) yield { type: 'usage', usage }
+      if (prematureRelay) {
+        throw new LlmError(
+          'Antigravity ended the turn before retrieving relayed tool result(s)',
+          'PROVIDER_ERROR',
+        )
+      }
+      if (stop === 'end_turn' && !turn.produced) {
+        throw new LlmError('Antigravity ended the turn without visible output', 'EMPTY_RESPONSE')
+      }
+      turn.complete()
+      yield finishForStop(stop)
+      return
+    } else if (event.kind === 'error') {
+      turn.fail(event.error)
+      turn.guard(signal)
+      return
     }
-  } finally {
-    signal?.removeEventListener('abort', cancel)
   }
 }

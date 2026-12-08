@@ -135,10 +135,8 @@ export function atomicWriteFile(
     `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
   )
   const mode = options?.mode
-  let created = false
   try {
     writeFileSync(tmpPath, content, { flag: 'wx', mode: mode ?? 0o666 })
-    created = true
     if (mode !== undefined) {
       try {
         chmodSync(tmpPath, mode)
@@ -148,12 +146,10 @@ export function atomicWriteFile(
     }
     renameSync(tmpPath, path)
   } catch (error) {
-    if (created) {
-      try {
-        unlinkSync(tmpPath)
-      } catch {
-        // Best-effort temp file cleanup.
-      }
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Best-effort temp file cleanup.
     }
     throw error
   }

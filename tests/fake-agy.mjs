@@ -15,6 +15,7 @@
 //   NOTICE / OUTLIMIT               emit agy retry / output-cap notices
 //   THOUGHT <text> / SAY <text>     emit thought / text chunks
 //   PROMPT_ERR                      reject session/prompt
+//   DROP_SESSION                    forget session server-side after replying (next RPC returns -32002)
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -189,6 +190,7 @@ async function runPrompt(s, text) {
   for (const line of text.split('\n')) {
     if (line === '<pi_history>') { inHistory = true; continue }
     if (line === '</pi_history>') { inHistory = false; continue }
+    if (inHistory) continue
     if (line.startsWith('CALL ')) {
       const [, name, ...rest] = line.split(' ')
       output.push(`RESULT(${name})=${await runToolCall(s, name, JSON.parse(rest.join(' ')))}`)
@@ -349,7 +351,12 @@ async function handleLine(line) {
         )
       }
       s.cancelled = false
-      return send({ jsonrpc: '2.0', id, result: await runPrompt(s, text) })
+      const result = await runPrompt(s, text)
+      if (text.includes('DROP_SESSION')) {
+        s.db?.close()
+        sessions.delete(s.id)
+      }
+      return send({ jsonrpc: '2.0', id, result })
     }
     if (method === 'session/close') {
       s?.db?.close()

@@ -294,7 +294,7 @@ tool-heavy or continued turns:
   reading the tail 64 KiB first and falling back to the head 64 KiB when larger,
   cached for 10 s by path stat signatures.
 - **Warning keys, UI freshness, and unified `RuntimeState` (`index.ts`):**
-  Visual status clearing (`clearStatusDisplay`) is decoupled from invalidating
+  Visual status clearing (`clearStatus`) is decoupled from invalidating
   pending async UI work (`invalidatePendingUi`), so intra-provider
   `model_select` retargets an in-flight settled check while discarding stale
   `session_start` or command updates. Low-quota warning keys include group,

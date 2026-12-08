@@ -27,8 +27,8 @@ directly without a loader.
 ### Status panel
 
 The panel reports the runtime as `idle`, `starting`, `ready`, or `error`.
-Viewing status never starts `agy`; before `agy` has been probed (by a turn,
-`/agy-acp refresh`, or plan discovery), it shows the isolated home and notes
+Viewing status never starts `agy`; before `agy` has been probed (by a turn or
+`/agy-acp refresh`), it shows the isolated home and notes
 that `agy` starts lazily. Models list their supported reasoning levels,
 including a fixed level where applicable.
 

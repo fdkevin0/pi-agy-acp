@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { prepareHome } from '../src/preflight.ts'
@@ -473,11 +473,24 @@ test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual 
   assert.equal(dual?.estimatedTokensUsed, 1234)
 })
 
-test('resolveSessionDbPath validates session ids and artifact cleanup scopes by sessionId', (t) => {
+function seedRelativeFiles(home, relPaths) {
+  for (const rel of relPaths) {
+    const full = join(home, rel)
+    mkdirSync(join(full, '..'), { recursive: true })
+    writeFileSync(full, rel)
+  }
+}
+
+test('resolveSessionDbPath validates session ids, fails closed on stat errors, and artifact cleanup scopes by sessionId', (t) => {
   const home = makeTempHome(t)
   assert.equal(resolveSessionDbPath(home, '../escape').kind, 'invalid')
   assert.equal(resolveSessionDbPath(home, 'a/b').kind, 'invalid')
   assert.equal(resolveSessionDbPath(home, 'missing-session').kind, 'missing')
+
+  // ELOOP on a cyclic symlink fails closed as invalid instead of throwing.
+  mkdirSync(join(home, 'agy/conversations'), { recursive: true })
+  symlinkSync('loop.db', join(home, 'agy/conversations/loop.db'))
+  assert.equal(resolveSessionDbPath(home, 'loop').kind, 'invalid')
 
   const targetFiles = [
     'agy/conversations/clean-me.db',
@@ -491,11 +504,7 @@ test('resolveSessionDbPath validates session ids and artifact cleanup scopes by 
     'agy/conversations/keep-me.db-journal',
     'agy/annotations/keep-me.pbtxt',
   ]
-  for (const rel of [...targetFiles, ...keepFiles]) {
-    const full = join(home, rel)
-    mkdirSync(join(full, '..'), { recursive: true })
-    writeFileSync(full, rel)
-  }
+  seedRelativeFiles(home, [...targetFiles, ...keepFiles])
   removeSessionArtifacts(home, 'clean-me')
   assert.equal(existsSync(join(home, 'agy/conversations/clean-me.db')), false)
   assert.equal(existsSync(join(home, 'agy/conversations/clean-me.db-journal')), false)

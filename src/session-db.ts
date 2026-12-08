@@ -193,13 +193,17 @@ export function resolveSessionDbPath(
 ): ResolvedSessionDb {
   if (!isValidSessionId(sessionId)) return { kind: 'invalid' }
   const dbPath = join(home, 'agy', 'conversations', `${sessionId}.db`)
-  const dbStat = statSync(dbPath, { bigint: true, throwIfNoEntry: false })
-  if (!dbStat) return { kind: 'missing' }
-  if (!dbStat.isFile()) return { kind: 'invalid' }
-  const walStat = statSync(`${dbPath}-wal`, { bigint: true, throwIfNoEntry: false })
-  const journalStat = statSync(`${dbPath}-journal`, { bigint: true, throwIfNoEntry: false })
-  const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
-  return { kind: 'ok', dbPath, stamp }
+  try {
+    const dbStat = statSync(dbPath, { bigint: true, throwIfNoEntry: false })
+    if (!dbStat) return { kind: 'missing' }
+    if (!dbStat.isFile()) return { kind: 'invalid' }
+    const walStat = statSync(`${dbPath}-wal`, { bigint: true, throwIfNoEntry: false })
+    const journalStat = statSync(`${dbPath}-journal`, { bigint: true, throwIfNoEntry: false })
+    const stamp = `${dbStat.mtimeNs}:${dbStat.size}|${walStat?.mtimeNs ?? 0n}:${walStat?.size ?? 0n}|${journalStat?.mtimeNs ?? 0n}:${journalStat?.size ?? 0n}`
+    return { kind: 'ok', dbPath, stamp }
+  } catch {
+    return { kind: 'invalid' }
+  }
 }
 
 const DURATION_FULL_RE = /^(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|[\u00b5\u03bc]s|ms|s|m|h))+$/

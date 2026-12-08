@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
@@ -19,6 +20,36 @@ import {
 import { abortable, atomicWriteFile, KeyedMutex } from '../src/util.ts'
 import { makeInMemoryAcpChild, tempDir } from './helpers.mjs'
 
+function echoRpcHandler(method, params) {
+  if (method === 'echo') return { echoed: params }
+  throw new JsonRpcRemoteError(method, { code: -32601, message: 'nope' })
+}
+
+function initOnlyAcpHandler(msg, reply) {
+  if (msg.method === 'initialize') reply({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
+}
+
+function makeToolRouter(handlers) {
+  return (req) => handlers[req.name](req)
+}
+
+function postChunkedOversize(url, headers) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, { method: 'POST', headers: { ...headers, 'transfer-encoding': 'chunked' } }, (res) => {
+      res.resume()
+      res.on('end', () => resolve(res.statusCode))
+    })
+    req.on('error', (err) => {
+      if (req.res) return
+      reject(err)
+    })
+    const half = Buffer.alloc(4.5 * 1024 * 1024, 0x78)
+    req.write(half)
+    req.write(half)
+    req.end()
+  })
+}
+
 test('JsonRpcPeer handles split frames, incoming requests/errors, malformed lines, and >16 MiB frame overflow', async () => {
   const input = new PassThrough()
   const output = new PassThrough()
@@ -29,10 +60,7 @@ test('JsonRpcPeer handles split frames, incoming requests/errors, malformed line
   output.on('data', (d) => written.push(d))
 
   const peer = new JsonRpcPeer(input, output, {
-    onRequest: (method, params) => {
-      if (method === 'echo') return { echoed: params }
-      throw new JsonRpcRemoteError(method, { code: -32601, message: 'nope' })
-    },
+    onRequest: echoRpcHandler,
     onNotification: (method, params) => notifications.push({ method, params }),
     onProtocolError: (d) => errors.push(d),
   })
@@ -62,9 +90,7 @@ test('JsonRpcPeer handles split frames, incoming requests/errors, malformed line
 
 test('AcpProcess terminates child on peer self-close and refuses unsupported agent RPCs', async () => {
   let terminated = false
-  const child = makeInMemoryAcpChild((msg, reply) => {
-    if (msg.method === 'initialize') reply({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
-  })
+  const child = makeInMemoryAcpChild(initOnlyAcpHandler)
   const origTerminate = child.terminate
   child.terminate = () => {
     terminated = true
@@ -92,17 +118,37 @@ test('AcpProcess terminates child on peer self-close and refuses unsupported age
   assert.equal(proc.alive, false)
 })
 
-test('McpBridge enforces tenant auth, 404/405/413/parse errors, SSE commit, and clean close', async (t) => {
+test('McpBridge enforces tenant auth, 404/405/413/parse errors, chunked 413, SSE commit + disconnect skip, and clean close', async (t) => {
   const { promise: toolStarted, resolve: markToolStarted } = Promise.withResolvers()
   const { promise: toolBlocked, resolve: releaseTool } = Promise.withResolvers()
+  const { promise: discStarted, resolve: markDiscStarted } = Promise.withResolvers()
+  const { promise: discCommitted, resolve: resolveDiscCommitted } = Promise.withResolvers()
   let toolAborted = false
   let commitCalls = 0
+  let discFinalizeCalls = 0
   const bridge = new McpBridge(
     {
       authorize: (tenant, token) => tenant === 't1' && token === 'sec',
       listTools: () => [{ name: 'bash', description: 'run', inputSchema: { type: 'object' } }],
-      callTool: async (req) => {
-        if (req.name === 'hang') {
+      callTool: makeToolRouter({
+        bash: (req) =>
+          req.commit(() => {
+            commitCalls++
+            return { content: [{ type: 'text', text: 'committed-ok' }] }
+          }),
+        disconnect: async (req) => {
+          const { promise: aborted, resolve: onAbort } = Promise.withResolvers()
+          req.signal.addEventListener('abort', onAbort, { once: true })
+          markDiscStarted()
+          await aborted
+          const result = req.commit(() => {
+            discFinalizeCalls++
+            return { content: [{ type: 'text', text: 'must-not-finalize' }] }
+          })
+          resolveDiscCommitted(result)
+          return result
+        },
+        hang: async (req) => {
           req.signal.addEventListener('abort', () => {
             toolAborted = true
             releaseTool()
@@ -110,12 +156,8 @@ test('McpBridge enforces tenant auth, 404/405/413/parse errors, SSE commit, and 
           markToolStarted()
           await toolBlocked
           return { content: [{ type: 'text', text: 'late' }] }
-        }
-        return req.commit(() => {
-          commitCalls++
-          return { content: [{ type: 'text', text: 'committed-ok' }] }
-        })
-      },
+        },
+      }),
     },
     { keepAliveMs: 60_000 },
   )
@@ -130,7 +172,7 @@ test('McpBridge enforces tenant auth, 404/405/413/parse errors, SSE commit, and 
   assert.equal((await fetch(`${bridge.url}/t1`, { method: 'GET', headers: auth })).status, 405)
   assert.equal((await fetch(`${bridge.url}/t1`, { method: 'DELETE', headers: auth })).status, 200)
 
-  // Parse error -> 400 -32700; notifications only -> 202; oversized body -> 413.
+  // Parse error -> 400 -32700; notifications only -> 202; oversized Content-Length and chunked POST -> 413.
   const badJson = await fetch(`${bridge.url}/t1`, { method: 'POST', headers: auth, body: '{bad' })
   assert.equal(badJson.status, 400)
   assert.equal((await badJson.json()).error.code, -32700)
@@ -140,6 +182,7 @@ test('McpBridge enforces tenant auth, 404/405/413/parse errors, SSE commit, and 
   )
   const huge = await fetch(`${bridge.url}/t1`, { method: 'POST', headers: auth, body: 'x'.repeat(8 * 1024 * 1024 + 16) })
   assert.equal(huge.status, 413)
+  assert.equal(await postChunkedOversize(`${bridge.url}/t1`, auth), 413)
 
   // Initialize records handshake; tools/call streams SSE result via commit().
   assert.equal(bridge.hasHandshake('t1'), false)
@@ -159,6 +202,22 @@ test('McpBridge enforces tenant auth, 404/405/413/parse errors, SSE commit, and 
   assert.match(callRes.headers.get('content-type') ?? '', /text\/event-stream/)
   assert.match(await callRes.text(), /committed-ok/)
   assert.equal(commitCalls, 1)
+
+  // Client disconnect before commit() skips finalize() and returns cancelled error result.
+  const discAc = new AbortController()
+  const discReq = fetch(`${bridge.url}/t1`, {
+    method: 'POST',
+    headers: auth,
+    signal: discAc.signal,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'disconnect', arguments: {} } }),
+  }).catch(() => null)
+  await discStarted
+  discAc.abort()
+  await discReq
+  const discResult = await discCommitted
+  assert.equal(discFinalizeCalls, 0)
+  assert.equal(discResult.isError, true)
+  assert.match(discResult.content[0].text, /cancelled/)
 
   // close() destroys open SSE call and aborts in-flight tool immediately.
   const hangReq = fetch(`${bridge.url}/t1`, {

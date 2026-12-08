@@ -222,3 +222,89 @@ test('pumpStep fails with PROVIDER_ERROR on premature end_turn while relaying, a
     (err) => err.code === 'EMPTY_RESPONSE',
   )
 })
+
+test('AcpTurn counts split 2-chunk retry notice once, guards inter-chunk aborts, and skips max_tokens continuation while relaying', async () => {
+  // Split 2-chunk notice + trailing footer counts as one retry notice.
+  const tSplit = new AcpTurn('t-split')
+  tSplit.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Please keep your reasoning and response shorter.' },
+  })
+  tSplit.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Retries remaining: 2' },
+  })
+  tSplit.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Clean answer' },
+  })
+  tSplit.bindPrompt(Promise.resolve({ stopReason: 'end_turn' }))
+  const splitChunks = await collectChunks(
+    pumpStep(tSplit, { parkSettleMs: 5, maxContinuations: 0, continuePrompt: async () => ({ stopReason: 'end_turn' }), cancel: () => {} }, undefined),
+  )
+  assert.equal(tSplit.retryNotices, 1)
+  assert.deepEqual(
+    splitChunks.filter((c) => c.type === 'text-delta').map((c) => c.text),
+    ['Clean answer'],
+  )
+
+  // Aborting signal after block-start cancels immediately without yielding text-delta.
+  const tAbort = new AcpTurn('t-abort')
+  const ac = new AbortController()
+  let cancelled = 0
+  tAbort.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'must-not-emit' } })
+  tAbort.bindPrompt(Promise.resolve({ stopReason: 'end_turn' }))
+  const gen = pumpStep(
+    tAbort,
+    {
+      parkSettleMs: 5,
+      maxContinuations: 0,
+      continuePrompt: async () => ({ stopReason: 'end_turn' }),
+      cancel: () => {
+        cancelled++
+      },
+    },
+    ac.signal,
+  )
+  const first = await gen.next()
+  assert.equal(first.value?.type, 'block-start')
+  ac.abort()
+  const second = await gen.next()
+  assert.equal(second.value?.type, 'finish')
+  assert.equal(second.value?.reason.kind, 'aborted')
+  const done = await gen.next()
+  assert.equal(done.done, true)
+  assert.equal(cancelled, 1)
+
+  // max_tokens does not auto-continue while relaying; surfaces PROVIDER_ERROR instead.
+  const tRelayMax = new AcpTurn('t-relay-max')
+  const relayAc = new AbortController()
+  let relayContinuations = 0
+  const parked = tRelayMax.invokeTool('bash', {}, 5, relayAc.signal)
+  await collectChunks(
+    pumpStep(tRelayMax, { parkSettleMs: 5, maxContinuations: 2, continuePrompt: async () => ({ stopReason: 'end_turn' }), cancel: () => {} }, undefined),
+  )
+  await parked
+  assert.equal(tRelayMax.isRelaying, true)
+  tRelayMax.bindPrompt(Promise.resolve({ stopReason: 'max_tokens' }))
+  await assert.rejects(
+    () =>
+      collectChunks(
+        pumpStep(
+          tRelayMax,
+          {
+            parkSettleMs: 5,
+            maxContinuations: 2,
+            continuePrompt: async () => {
+              relayContinuations++
+              return { stopReason: 'end_turn' }
+            },
+            cancel: () => {},
+          },
+          undefined,
+        ),
+      ),
+    (err) => err.code === 'PROVIDER_ERROR',
+  )
+  assert.equal(relayContinuations, 0)
+})
