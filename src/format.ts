@@ -17,11 +17,10 @@ export interface FormattedNotice {
   level: 'info' | 'warning' | 'error'
 }
 
-function formatAccount(account?: AccountInfo): string {
-  return [account?.email, account?.plan].filter(Boolean).join(' · ')
+export function bucketLabel(bucket: QuotaBucket): string {
+  return bucket.window || bucket.name || bucket.id || 'quota'
 }
 
-/** Convert a remaining fraction (`0..1`) into the fraction shown for `display`. */
 export function displayFraction(
   remainingFraction: number,
   display: QuotaDisplay = 'used',
@@ -35,28 +34,11 @@ export function formatQuotaStatus(
   display: QuotaDisplay = 'used',
 ): string | undefined {
   const quota = quotaForModel(snapshot, model)
-  if (!quota) return undefined
-  return `AGY ${Math.round(displayFraction(quota.fraction, display) * 100)}%`
+  return quota ? `AGY ${Math.round(displayFraction(quota.fraction, display) * 100)}%` : undefined
 }
 
-const WINDOW_DURATION = /^(\d+)([mhdw])$/
-const WINDOW_UNIT_SECONDS: Record<string, number> = {
-  m: 60,
-  h: 3600,
-  d: 86400,
-  w: 7 * 86400,
-}
-
-function windowSeconds(window: string): number | undefined {
-  const normalized = window.trim().toLowerCase()
-  if (normalized === 'weekly') return 7 * 86400
-  if (normalized === 'daily') return 86400
-  const match = WINDOW_DURATION.exec(normalized)
-  if (!match) return undefined
-  const count = Number(match[1])
-  const unit = WINDOW_UNIT_SECONDS[match[2]!]
-  return count > 0 && unit !== undefined ? count * unit : undefined
-}
+const formatAccount = (a?: AccountInfo) => [a?.email, a?.plan].filter(Boolean).join(' · ')
+const UNIT_SECS: Record<string, number> = { m: 60, h: 3600, d: 86400, w: 604800 }
 
 function isUntouchedRollingReset(
   bucket: QuotaBucket,
@@ -66,9 +48,11 @@ function isUntouchedRollingReset(
   if (fraction === undefined || fraction < 1) return false
   const resetMs = Date.parse(bucket.resetTime)
   if (!Number.isFinite(resetMs)) return false
-  const windowSecs = windowSeconds(bucket.window)
-  if (windowSecs === undefined) return false
-  return Math.abs((resetMs - now) / 1000 - windowSecs) <= 60
+  const norm = bucket.window.trim().toLowerCase()
+  const m = /^(\d+)([mhdw])$/.exec(norm)
+  const secs =
+    norm === 'weekly' ? 604800 : norm === 'daily' ? 86400 : m && Number(m[1]) > 0 ? Number(m[1]) * UNIT_SECS[m[2]!]! : undefined
+  return secs !== undefined && Math.abs((resetMs - now) / 1000 - secs) <= 60
 }
 
 function resetCountdown(resetTime: string, now: number): string {
@@ -92,42 +76,27 @@ export function formatQuota(
   const lines = [`Antigravity Quota${stale ? ' (stale)' : ''}`]
   const account = formatAccount(snapshot.account)
   if (account) lines.push(`  Account:  ${account}`)
-  let level: FormattedNotice['level'] =
-    snapshot.status === 'error' ? 'error' : 'info'
+  let level: FormattedNotice['level'] = snapshot.status === 'error' ? 'error' : 'info'
   if (snapshot.status === 'error')
     lines.push(`✖ Error: ${snapshot.error || 'Quota request failed.'}`)
-  if (snapshot.groups.length === 0 && snapshot.status !== 'error') {
-    lines.push('No quota data available.')
-  }
+  else if (snapshot.groups.length === 0) lines.push('No quota data available.')
+
   for (const group of snapshot.groups) {
     lines.push('', `  ${group.name || 'Unnamed model group'}`)
-    const description = group.description
-      .replace(EXPLICIT_MEMBERS_PREFIX, '')
-      .trim()
-    if (description) {
-      lines.push(`    ${description}`)
-    }
-    if (group.buckets.length === 0)
-      lines.push('    No quota windows available.')
+    const description = group.description.replace(EXPLICIT_MEMBERS_PREFIX, '').trim()
+    if (description) lines.push(`    ${description}`)
+    if (group.buckets.length === 0) lines.push('    No quota windows available.')
     for (const bucket of group.buckets) {
       const fraction = clampFraction(bucket.remainingFraction)
-      const shown =
-        fraction === undefined ? undefined : displayFraction(fraction, display)
+      const shown = fraction === undefined ? undefined : displayFraction(fraction, display)
       const filled = shown === undefined ? 0 : Math.round(shown * 12)
       const bar = '█'.repeat(filled) + '░'.repeat(12 - filled)
-      const percent =
-        shown === undefined ? 'n/a' : `${Math.round(shown * 100)}%`
-      const label = (
-        bucket.window ||
-        bucket.name ||
-        bucket.id ||
-        'quota'
-      ).padEnd(7)
+      const percent = shown === undefined ? 'n/a' : `${Math.round(shown * 100)}%`
       const reset =
         bucket.resetTime && !isUntouchedRollingReset(bucket, fraction, now)
           ? ` · ${resetCountdown(bucket.resetTime, now)}`
           : ''
-      lines.push(`    ${label} [${bar}] ${percent.padStart(4)}${reset}`)
+      lines.push(`    ${bucketLabel(bucket).padEnd(7)} [${bar}] ${percent.padStart(4)}${reset}`)
       if (fraction !== undefined) {
         if (fraction <= 0.05) level = 'error'
         else if (fraction <= 0.2 && level !== 'error') level = 'warning'
@@ -154,42 +123,28 @@ export function formatStatus(status: RuntimeStatus): FormattedNotice {
     `  Home:     ${status.home}`,
     ...(account ? [`  Account:  ${account}`] : []),
     `  Sessions: ${status.liveSessions} live · ${status.activeTurns} active turn(s)`,
-    `  Context:  ${status.contextWindow ? `${Math.round(status.contextWindow / 1024)}K tokens` : 'dynamic (unprobed)'} · default effort: ${status.defaultEffort}${status.efforts.length > 0 ? ` (${status.efforts.join(', ')})` : ''}`,
+    `  Context:  ${status.contextWindow ? `${Math.round(status.contextWindow / 1024)}K tokens` : 'dynamic (unprobed)'} · default effort: ${status.defaultEffort}${status.efforts.length ? ` (${status.efforts.join(', ')})` : ''}`,
     '  Models:',
-  ]
-  if (status.models.length === 0) lines.push('    No models available.')
-  for (const model of status.models) {
-    const efforts =
-      model.efforts.length > 0
-        ? `[${model.efforts.join(', ')}]`
-        : model.fixedEffort
-          ? `[${model.fixedEffort}] (fixed)`
+    ...(status.models.length === 0 ? ['    No models available.'] : []),
+    ...status.models.map((m) => {
+      const efforts = m.efforts.length
+        ? `[${m.efforts.join(', ')}]`
+        : m.fixedEffort
+          ? `[${m.fixedEffort}] (fixed)`
           : 'no effort selector'
-    const ctx = model.contextWindow
-      ? ` · ${Math.round(model.contextWindow / 1024)}K`
-      : ''
-    lines.push(`    ${model.id} (${model.name}) — ${efforts}${ctx}`)
-  }
+      const ctx = m.contextWindow ? ` · ${Math.round(m.contextWindow / 1024)}K` : ''
+      return `    ${m.id} (${m.name}) — ${efforts}${ctx}`
+    }),
+  ]
   if (status.lastTurn) {
-    const turn = status.lastTurn
-    const duration =
-      turn.durationMs < 1000
-        ? `${Math.round(turn.durationMs)}ms`
-        : `${(turn.durationMs / 1000).toFixed(1)}s`
-    const retries =
-      turn.retryNotices > 0 ? ` · ${turn.retryNotices} retries` : ''
-    lines.push(
-      `  Last turn: ${turn.model} · effort: ${turn.effort} · ${turn.outcome} · ${duration}${retries}`,
-    )
+    const t = status.lastTurn
+    const duration = t.durationMs < 1000 ? `${Math.round(t.durationMs)}ms` : `${(t.durationMs / 1000).toFixed(1)}s`
+    const retries = t.retryNotices > 0 ? ` · ${t.retryNotices} retries` : ''
+    lines.push(`  Last turn: ${t.model} · effort: ${t.effort} · ${t.outcome} · ${duration}${retries}`)
   }
   if (status.error) lines.push(`✖ Error: ${status.error}`)
   return {
     text: lines.join('\n'),
-    level:
-      status.state === 'error'
-        ? 'error'
-        : status.lastTurn?.outcome === 'error'
-          ? 'warning'
-          : 'info',
+    level: status.state === 'error' ? 'error' : status.lastTurn?.outcome === 'error' ? 'warning' : 'info',
   }
 }
