@@ -151,7 +151,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   wait up to 5 s for `promptSettled`); only a fully drained `tool-calls` handoff
   preserves parked calls. First interruption wins (`abandon` vs `fail`), and
   cancellation takes precedence over buffered output.
-- **Subprocess hardening (`src/host.ts`, `src/preflight.ts`):**
+- **Subprocess hardening (`src/host.ts`):**
   - Unix spawns `agy` in detached process groups (`-pid` `SIGTERM` → `SIGKILL`
     after 5 s for ACP or 1 s for helper commands); Windows terminates process
     trees via `taskkill /T /F /PID`. Helper commands wait up to 250 ms
@@ -189,7 +189,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   and sockets without waiting on tool promises. Bridge listener errors route to
   `host.log.info` (discarded in the Pi extension to protect TUI rendering).
 
-### JSON-RPC framing (`src/jsonrpc.ts`)
+### JSON-RPC framing (`src/acp-process.ts`)
 
 - Newline-delimited JSON-RPC 2.0 over UTF-8 stdio streams.
 - Frames (or unterminated buffers) exceeding 16 MiB chars (`MAX_LINE_CHARS`)
@@ -200,7 +200,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   the link; malformed `message.error` objects reject the pending request with
   `-32603`; unknown incoming agent requests return `-32601`.
 
-### Fail-closed permission policy (`src/permissions.ts`)
+### Fail-closed permission policy (`src/mcp-bridge.ts`)
 
 - Isolated `<PI_AGY_HOME>/agy/settings.json` sets
   `toolPermission: 'request-review'` and `agentMode: ''`.
@@ -280,32 +280,30 @@ tool-heavy or continued turns:
 
 ## Quota reader and Pi stream contracts
 
-- **Quota reader (`src/quota.ts`) and model matching (`src/quota-match.ts`):**
+- **Quota reader and model matching (`src/quota.ts`):**
   `src/quota.ts` runs `agy usage --output-format json` with closed `stdin`, a
   1 MiB `stdout` cap, a 45 s timeout, and early abort if `stderr` matches
   `Authentication required`. Uses a monotonic clock (`performance.now()`) for
-  its 2-minute TTL, filters `disabled === true` buckets, and shares concurrent
-  in-flight queries. `src/quota-match.ts` owns model-to-group quota matching
-  (`quotaForModel`, explicit member lists, effort/thinking qualifiers, and
-  fail-closed ambiguity rejection), leaving `src/format.ts` focused on TUI
-  notice formatting.
+  its 2-minute TTL, filters `disabled === true` buckets, shares concurrent
+  in-flight queries, and owns model-to-group quota matching (`quotaForModel`,
+  explicit member lists, effort/thinking qualifiers, and fail-closed ambiguity
+  rejection), leaving `index.ts` focused on TUI notice formatting.
 - **Account email scan (`src/quota.ts`):** Checks `cli.log` plus the newest 10
   `log/cli-*.log` and `log/acp-server-*.log` files (newest-first, deduplicated),
   reading the tail 64 KiB first and falling back to the head 64 KiB when larger,
   cached for 10 s by path stat signatures.
-- **Warning keys, UI freshness, and unified `RuntimeState` (`index.ts`):**
+- **Warning keys, UI freshness, and runtime reset lifecycle (`index.ts`):**
   Visual status clearing (`clearStatus`) is decoupled from invalidating
   pending async UI work (`invalidatePendingUi`), so intra-provider
   `model_select` retargets an in-flight settled check while discarding stale
   `session_start` or command updates. Low-quota warning keys include group,
   bucket ID, window label, reset time, and threshold (`20` or `5`). Runtime
-  lifecycle is held in a single `RuntimeState` discriminated union
-  (`active` | `resetting` | `disposed`): `streamSimple`, network
-  `refreshModels`, `session_start`, and `/agy-acp status|quota|refresh` all wait
-  on an in-flight `/agy-acp reset` via `waitForActiveRuntime(signal)` (abortable
-  via TUI loader signal) and only treat the runtime as disposed when
-  `state.kind === 'disposed'`, while `models()` reads only when
-  `state.kind === 'active'`.
+  lifecycle tracks `disposed` and an in-flight `resetting` promise:
+  `streamSimple`, network `refreshModels`, `session_start`, and `/agy-acp
+  status|quota|refresh` all wait on an in-flight `/agy-acp reset` via
+  `waitForActiveRuntime(signal)` (abortable via TUI loader signal) and only
+  treat the runtime as disposed when `disposed` is true, while `models()` reads
+  only when `!disposed && !resetting`.
 - **Pi stream hooks (`src/pi-stream.ts`):**
   - `onPayload` can replace the request (strictly validated; invalid shapes
     throw `INVALID_PAYLOAD`; `sessionId` and `signal` are always preserved;
