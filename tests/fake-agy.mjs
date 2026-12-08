@@ -175,8 +175,12 @@ function recordGenMetadata(s, text) {
 async function runPrompt(s, text) {
   recordGenMetadata(s, text)
   update(s.id, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `thinking(${s.level})` } })
-  if (text.includes('NOTICE'))
-    update(s.id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ API error (attempt 1): EOF\n' } })
+  if (text.includes('NOTICE')) {
+    update(s.id, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '\n⚠ API error (attempt 1): EOF\n' },
+    })
+  }
   if (text.includes('OUTLIMIT')) {
     update(s.id, {
       sessionUpdate: 'agent_message_chunk',
@@ -304,7 +308,10 @@ async function handleLine(line) {
         mkdirSync(brainDir, { recursive: true })
         s.db = new DatabaseSync(join(convDir, `${s.id}.db`))
         s.db.exec(
-          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);',
+          'PRAGMA journal_mode=WAL; ' +
+          'CREATE TABLE IF NOT EXISTS gen_metadata ' +
+          '(idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); ' +
+          'CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);',
         )
         writeFileSync(join(brainDir, 'note.md'), 'fake session')
       }
@@ -332,23 +339,32 @@ async function handleLine(line) {
     }
     const s = sessions.get(params?.sessionId)
     if (method === 'session/set_config_option') {
-      if (!s) return send({ jsonrpc: '2.0', id, error: { code: -32002, message: `session "${params?.sessionId}" not found` } })
+      if (!s) {
+        const message = `session "${params?.sessionId}" not found`
+        return send({ jsonrpc: '2.0', id, error: { code: -32002, message } })
+      }
       if (params.configId === 'model') s.model = params.value
       if (params.configId === 'thought_level') {
-        if (s.model.startsWith('gpt-oss') || s.model.startsWith('gemini-pro-orchestrator'))
-          return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Thinking level "${params.value}" is not offered for model "${s.model}"` } })
+        if (s.model.startsWith('gpt-oss') || s.model.startsWith('gemini-pro-orchestrator')) {
+          const message = `Thinking level "${params.value}" is not offered for model "${s.model}"`
+          return send({ jsonrpc: '2.0', id, error: { code: -32602, message } })
+        }
         s.level = params.value
       }
       return send({ jsonrpc: '2.0', id, result: { configOptions: configOptions(s) } })
     }
     if (method === 'session/prompt') {
-      if (!s) return send({ jsonrpc: '2.0', id, error: { code: -32002, message: `session "${params?.sessionId}" not found` } })
+      if (!s) {
+        const message = `session "${params?.sessionId}" not found`
+        return send({ jsonrpc: '2.0', id, error: { code: -32002, message } })
+      }
       const text = params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
       if (logFile) {
-        appendFileSync(
-          logFile,
-          `${JSON.stringify({ session: s.id, text, images: params.prompt.filter((b) => b.type === 'image').length, tools: s.tools, model: s.model, level: s.level, system: s.system })}\n`,
-        )
+        const entry = {
+          session: s.id, text, images: params.prompt.filter((b) => b.type === 'image').length,
+          tools: s.tools, model: s.model, level: s.level, system: s.system,
+        }
+        appendFileSync(logFile, `${JSON.stringify(entry)}\n`)
       }
       s.cancelled = false
       const result = await runPrompt(s, text)

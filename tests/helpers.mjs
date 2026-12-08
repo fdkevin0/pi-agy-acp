@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_CONFIG } from '../src/config.ts'
+import { DEFAULT_CONFIG } from '../src/util.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 
 export const FAKE_AGY = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
@@ -185,12 +185,17 @@ export function sampleUsageJson(overrides) {
             description: 'Models within this group: Gemini 4 Neon, Gemini 4 Argon, Gemini 3.8 Flash',
             buckets: [
               { id: 'b5h', name: '5h', window: '5h', remaining_fraction: 0.85, reset_time: '2099-01-01T05:00:00Z' },
-              { id: 'bwk', name: 'weekly', window: 'weekly', remaining_fraction: 0.6, reset_time: '2099-01-07T00:00:00Z' },
+              {
+                id: 'bwk', name: 'weekly', window: 'weekly',
+                remaining_fraction: 0.6, reset_time: '2099-01-07T00:00:00Z',
+              },
             ],
           },
           {
             name: 'Claude & GPT',
-            description: 'Models within this group: Claude Sonnet 5.5 (Thinking), Claude Opus 5.5 (Thinking), GPT-OSS 120B (Medium)',
+            description:
+              'Models within this group: Claude Sonnet 5.5 (Thinking), ' +
+              'Claude Opus 5.5 (Thinking), GPT-OSS 120B (Medium)',
             buckets: [
               { id: 'c5h', name: '5h', window: '5h', remaining_fraction: 0.15, reset_time: '2099-01-01T05:00:00Z' },
             ],

@@ -44,7 +44,16 @@ function fixture(t, version = '1.2.3') {
   )
   writeFileSync(
     join(root, 'bin', 'gh'),
-    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS_FILE"\ncase "$2" in\nview) exit "$VIEW_EXIT" ;;\ncreate) exit "$CREATE_EXIT" ;;\n*) exit 99 ;;\nesac\n',
+    [
+      '#!/bin/sh',
+      'printf "%s\\n" "$*" >> "$CALLS_FILE"',
+      'case "$2" in',
+      'view) exit "$VIEW_EXIT" ;;',
+      'create) exit "$CREATE_EXIT" ;;',
+      '*) exit 99 ;;',
+      'esac',
+      '',
+    ].join('\n'),
     { mode: 0o755 },
   )
   return (name, env = {}) => {

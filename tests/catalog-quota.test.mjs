@@ -3,21 +3,14 @@ import { test } from 'node:test'
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ModelCatalog, nearestEffort } from '../src/catalog.ts'
-import {
-  formatQuota,
-  formatQuotaStatus,
-  formatStatus,
-} from '../src/format.ts'
-import {
-  createEmailCache,
-  parseUsage,
-  QuotaReader,
-  readLoggedEmail,
-} from '../src/quota.ts'
-import { quotaForModel } from '../src/quota-match.ts'
+import { formatQuota, formatQuotaStatus, formatStatus } from '../index.ts'
+import { createEmailCache, parseUsage, quotaForModel, QuotaReader, readLoggedEmail } from '../src/quota.ts'
 import { sampleUsageJson, tempDir } from './helpers.mjs'
 
-test('ModelCatalog cold-starts empty, derives efforts from grouped options and availableModels, and invalidates contextWindows on binary change', (t) => {
+test(
+  'ModelCatalog cold-starts empty, derives efforts from grouped options and availableModels,' +
+    ' and invalidates contextWindows on binary change',
+  (t) => {
   const cachePath = join(tempDir(t, 'pi-cat-'), 'catalog.json')
   const cold = new ModelCatalog(cachePath, 'fp-1')
   assert.deepEqual(cold.list(), [])
@@ -101,7 +94,9 @@ test('parseUsage filters disabled and malformed buckets', () => {
   assert.deepEqual(groups[0].buckets.map((b) => b.id), ['ok'])
 })
 
-test('QuotaReader enforces monotonic TTL, coalesces concurrent calls, caches errors, and aborts on auth failure', async () => {
+test(
+  'QuotaReader enforces monotonic TTL, coalesces concurrent calls, caches errors, and aborts on auth failure',
+  async () => {
   let clock = 100
   let calls = 0
   let nextResult = { code: 0, stdout: sampleUsageJson(), stderr: '' }
@@ -206,7 +201,9 @@ test('quotaForModel matches explicit groups, generic families, and fails closed 
   assert.equal(quotaForModel(genericSnap, { id: 'gemini-4-hydrogen' })?.fraction, 0.5)
 })
 
-test('formatQuota, formatQuotaStatus, and formatStatus render modes, untouched rolling resets, and severity levels', () => {
+test(
+  'formatQuota, formatQuotaStatus, and formatStatus render modes, untouched rolling resets, and severity levels',
+  () => {
   const now = Date.parse('2026-06-01T00:00:00Z')
   const snapshot = {
     status: 'ok',
