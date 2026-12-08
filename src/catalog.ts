@@ -7,8 +7,6 @@ export interface AvailableModel { modelId: string; name?: string }
 interface CatalogData {
   models: CatalogModel[]
   efforts: Effort[]
-  byModel: Record<string, Effort[]>
-  contextWindows: Record<string, number>
   tier?: { id?: string; name: string }
   supportsImage?: boolean
   binaryFingerprint?: string
@@ -62,7 +60,9 @@ const parseEfforts = (raw: unknown): Effort[] =>
 const isValidCtx = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0
 
 export class ModelCatalog {
-  private readonly data: CatalogData = { models: [], efforts: [], byModel: {}, contextWindows: {} }
+  private readonly data: CatalogData = { models: [], efforts: [] }
+  private readonly byModel = new Map<string, Effort[]>()
+  private readonly contextWindows = new Map<string, number>()
   private available: readonly AvailableModel[] | undefined
   private currentFingerprint: string | undefined
   private observed = false
@@ -79,15 +79,15 @@ export class ModelCatalog {
     (this.currentFingerprint === undefined || this.data.binaryFingerprint === this.currentFingerprint)
   isCurrent = (): boolean => this.observed || this.hasFreshCache()
   inputModalities = (): ('text' | 'image')[] => (this.data.supportsImage === false ? ['text'] : ['text', 'image'])
-  contextWindowFor = (modelId: string): number | undefined => this.data.contextWindows[modelId]
+  contextWindowFor = (modelId: string): number | undefined => this.contextWindows.get(modelId)
   list = (): readonly CatalogModel[] => this.data.models
   tier = (): Readonly<{ id?: string; name: string }> | undefined => this.data.tier
   effortList = (): readonly Effort[] => this.data.efforts
   fixedEffort = (id: string): Effort | undefined => splitEffortSuffix(id)?.effort
   effortsFor = (id: string): readonly Effort[] =>
-    this.data.byModel[id] ?? (this.fixedEffort(id) === undefined ? this.data.efforts : [])
+    this.byModel.get(id) ?? (this.fixedEffort(id) === undefined ? this.data.efforts : [])
   supportsEffortSelection = (id: string): boolean => {
-    const obs = this.data.byModel[id]
+    const obs = this.byModel.get(id)
     return obs !== undefined ? obs.length > 0 : this.fixedEffort(id) === undefined
   }
 
@@ -103,16 +103,16 @@ export class ModelCatalog {
     if (!fingerprint || this.currentFingerprint === fingerprint) return false
     this.currentFingerprint = fingerprint
     if (this.data.binaryFingerprint === fingerprint) return false
-    const hadCtx = Object.keys(this.data.contextWindows).length > 0
-    this.data.contextWindows = {}
+    const hadCtx = this.contextWindows.size > 0
+    this.contextWindows.clear()
     this.observed = false
     if (hadCtx) this.save()
     return hadCtx
   }
 
   observeContextWindow(modelId: string, contextWindow: number | undefined): boolean {
-    if (!modelId || !isValidCtx(contextWindow) || this.data.contextWindows[modelId] === contextWindow) return false
-    this.data.contextWindows[modelId] = contextWindow
+    if (!modelId || !isValidCtx(contextWindow) || this.contextWindows.get(modelId) === contextWindow) return false
+    this.contextWindows.set(modelId, contextWindow)
     this.save()
     return true
   }
@@ -139,7 +139,7 @@ export class ModelCatalog {
       this.data.models = modelEntries.map((o) => ({ id: o.value, name: o.name ?? o.value }))
       if (this.currentFingerprint !== undefined) this.data.binaryFingerprint = this.currentFingerprint
       const activeIds = new Set(this.data.models.map((m) => m.id))
-      for (const id of Object.keys(this.data.byModel)) if (!activeIds.has(id)) delete this.data.byModel[id]
+      for (const id of [...this.byModel.keys()]) if (!activeIds.has(id)) this.byModel.delete(id)
     }
     if (this.available) {
       const byBase = new Map<string, Set<Effort>>()
@@ -151,12 +151,12 @@ export class ModelCatalog {
       }
       for (const { id } of this.data.models) {
         const matched = byBase.get(id)
-        if (matched) this.data.byModel[id] = EFFORTS.filter((e) => matched.has(e))
-        else if (exactIds.has(id)) this.data.byModel[id] = []
+        if (matched) this.byModel.set(id, EFFORTS.filter((e) => matched.has(e)))
+        else if (exactIds.has(id)) this.byModel.set(id, [])
       }
     }
     const union = new Set<Effort>(levelEfforts)
-    for (const m of this.data.models) for (const e of this.data.byModel[m.id] ?? []) union.add(e)
+    for (const m of this.data.models) for (const e of this.byModel.get(m.id) ?? []) union.add(e)
     if (union.size > 0) this.data.efforts = EFFORTS.filter((e) => union.has(e))
     this.save()
     return before !== visible()
@@ -164,7 +164,19 @@ export class ModelCatalog {
 
   private save(): void {
     try {
-      writeJson(this.cachePath, this.data, { ifChanged: true })
+      writeJson(
+        this.cachePath,
+        {
+          models: this.data.models,
+          efforts: this.data.efforts,
+          byModel: Object.fromEntries(this.byModel),
+          contextWindows: Object.fromEntries(this.contextWindows),
+          tier: this.data.tier,
+          supportsImage: this.data.supportsImage,
+          binaryFingerprint: this.data.binaryFingerprint,
+        },
+        { ifChanged: true },
+      )
     } catch {
       // Cache only speeds up the next cold start.
     }
@@ -181,12 +193,12 @@ export class ModelCatalog {
     this.data.efforts = parseEfforts(parsed.efforts)
     if (isRecord(parsed.byModel)) {
       for (const [id, vals] of Object.entries(parsed.byModel)) {
-        if (Array.isArray(vals)) this.data.byModel[id] = parseEfforts(vals)
+        if (Array.isArray(vals)) this.byModel.set(id, parseEfforts(vals))
       }
     }
     if ((expectedFingerprint === undefined || storedFp === expectedFingerprint) && isRecord(parsed.contextWindows)) {
       for (const [id, val] of Object.entries(parsed.contextWindows)) {
-        if (id && isValidCtx(val)) this.data.contextWindows[id] = val
+        if (id && isValidCtx(val)) this.contextWindows.set(id, val)
       }
     }
     if (Array.isArray(parsed.models)) {

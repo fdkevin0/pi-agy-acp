@@ -61,6 +61,17 @@ test(
   assert.equal(warm.contextWindowFor('gemini-4-neon'), 512_000)
   assert.equal(warm.tier()?.name, 'Google AI Ultra')
 
+  // Prototype-property model IDs never collide with Object.prototype before or after load().
+  assert.equal(warm.contextWindowFor('toString'), undefined)
+  assert.equal(warm.contextWindowFor('constructor'), undefined)
+  assert.equal(warm.contextWindowFor('__proto__'), undefined)
+  assert.deepEqual(warm.effortsFor('toString'), ['low', 'high', 'xhigh'])
+  assert.deepEqual(warm.effortsFor('constructor'), ['low', 'high', 'xhigh'])
+  assert.deepEqual(warm.effortsFor('__proto__'), ['low', 'high', 'xhigh'])
+  assert.equal(warm.supportsEffortSelection('toString'), true)
+  assert.equal(warm.supportsEffortSelection('constructor'), true)
+  assert.equal(warm.supportsEffortSelection('__proto__'), true)
+
   // Reloading with new binary fingerprint drops cached contextWindows while keeping models visible.
   const upgraded = new ModelCatalog(cachePath, 'fp-2')
   assert.equal(upgraded.hasFreshCache(), false)

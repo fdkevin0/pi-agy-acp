@@ -226,10 +226,17 @@ export class AcpProcess {
       return
     }
     if (method === 'session/request_permission') {
-      const outcome = isRecord(p) && typeof p.sessionId === 'string'
-        ? this.listeners.get(p.sessionId)?.onPermission?.(p as unknown as AcpPermissionRequest)
-        : undefined
-      return this.write({ jsonrpc: '2.0', id, result: { outcome: outcome ?? { outcome: 'cancelled' } } })
+      try {
+        const outcome = isRecord(p) && typeof p.sessionId === 'string'
+          ? this.listeners.get(p.sessionId)?.onPermission?.(p as unknown as AcpPermissionRequest)
+          : undefined
+        return this.write({ jsonrpc: '2.0', id, result: { outcome: outcome ?? { outcome: 'cancelled' } } })
+      } catch (error) {
+        const rpc = error instanceof JsonRpcRemoteError
+          ? error.rpc
+          : { code: -32603, message: error instanceof Error ? error.message : String(error) }
+        return this.write({ jsonrpc: '2.0', id, error: rpc })
+      }
     }
     this.options.log?.(`acp: refused agent request ${method}`)
     this.write({ jsonrpc: '2.0', id, error: { code: -32601, message: `${method} is not supported by Pi` } })
