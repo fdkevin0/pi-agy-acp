@@ -32,6 +32,15 @@ test('classifyAgentRetryNotice drops transient agy notices, holds prefixes, and 
     ),
     'drop',
   )
+  assert.equal(
+    classifyAgentRetryNotice(
+      'Model output error: ' +
+        'Model output must contain either output text or tool calls, these cannot both be empty, please try again',
+    ),
+    'drop',
+  )
+  assert.equal(classifyAgentRetryNotice('Model output error: '), 'hold')
+  assert.equal(classifyAgentRetryNotice('Model output error: Retries remaining: 2'), 'emit')
   assert.equal(classifyAgentRetryNotice('Please keep your reasoning'), 'hold')
   assert.equal(classifyAgentRetryNotice('Here is the solution.'), 'emit')
 })

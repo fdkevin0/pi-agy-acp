@@ -22,12 +22,16 @@ const EXACT_NOTICES: readonly { text: string; stripPeriods?: boolean }[] = [
   { text: 'please keep your reasoning and response shorter', stripPeriods: true },
   { text: 'the stream was interrupted. please continue the task you were working on.' },
   { text: 'model output must contain either output text or tool calls, these cannot both be empty, please try again' },
+  {
+    text: 'model output error: ' +
+      'model output must contain either output text or tool calls, these cannot both be empty, please try again',
+  },
 ]
 
 type Footer = { kind: 'incomplete' | 'zero' | 'positive'; start: number }
 
 const normalizeNotice = (raw: string): string =>
-  raw.replace(/⚠/g, ' ').replace(/(?:^|\n)\s*(?:model output )?error:\s*/gi, ' ')
+  raw.replace(/⚠/g, ' ').replace(/(?:^|\n)\s*error:\s*/gi, ' ')
     .replace(/\s+/g, ' ').trim().toLowerCase()
 
 function classifyNotice(raw: string): { kind: 'drop' | 'hold' | 'emit'; footer?: Footer; stripped?: string } {

@@ -25,6 +25,10 @@ function makeToolRouter(handlers) {
   return (req) => handlers[req.name](req)
 }
 
+function throwPermission() {
+  throw new Error('permission boom')
+}
+
 function makeFramingChild() {
   const child = makeInMemoryAcpChild((msg, reply) => {
     if (msg.method === 'initialize') reply({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })
@@ -57,7 +61,7 @@ function postChunkedOversize(url, headers) {
   })
 }
 
-test('AcpProcess handles split frames, malformed lines, updates, -32601 refusal, and >16 MiB overflow', async () => {
+test('AcpProcess handles split frames, malformed lines, updates, -32601/-32603, and >16 MiB overflow', async () => {
   let terminated = false
   const updates = []
   const logs = []
@@ -75,7 +79,9 @@ test('AcpProcess handles split frames, malformed lines, updates, -32601 refusal,
   })
   await proc.start(5_000)
 
-  const session = await proc.newSession({}, { onUpdate: (u) => updates.push(u) }, 5_000)
+  const session = await proc.newSession(
+    {}, { onUpdate: (u) => updates.push(u), onPermission: throwPermission }, 5_000,
+  )
   assert.equal(session.sessionId, 's1')
   assert.equal(logs.length, 1)
 
@@ -88,12 +94,17 @@ test('AcpProcess handles split frames, malformed lines, updates, -32601 refusal,
   assert.equal(updates.length, 1)
   assert.equal(updates[0].content.text, 'hi')
 
-  // Unsupported agent request gets -32601.
+  // Unsupported agent request gets -32601; throwing onPermission gets -32603 while keeping process alive.
   const replies = []
   child.stdin.on('data', (chunk) => replies.push(chunk.toString()))
   child.send({ jsonrpc: '2.0', id: 99, method: 'fs/read_text_file', params: {} })
+  child.send({
+    jsonrpc: '2.0', id: 100, method: 'session/request_permission', params: { sessionId: 's1', options: [] },
+  })
   await new Promise((r) => setImmediate(r))
   assert.match(replies.join(''), /"id":99,"error":\{"code":-32601/)
+  assert.match(replies.join(''), /"id":100,"error":\{"code":-32603,"message":"permission boom"\}/)
+  assert.equal(proc.alive, true)
 
   // Oversized frame > 16 MiB closes peer, rejects pending requests, and terminates child.
   const pendingP = proc.prompt('s1', [{ type: 'text', text: 'slow' }])
