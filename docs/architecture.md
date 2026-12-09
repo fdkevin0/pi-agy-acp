@@ -119,7 +119,7 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   conversation stores its live binding in an atomic `LiveSession` object
   (`sessionId`, `tenantKey`, `process`) so a conversation is either bound to one
   complete session or cleanly unbound (MCP bearer secrets and advertised tool
-  snapshots live exclusively on `TenantBinding`). The capacity lock enforces
+  snapshots are owned exclusively by `McpBridge`). The capacity lock enforces
   `maxLiveSessions` (16), evicting the oldest idle conversation first and
   failing fast with `CAPACITY_EXCEEDED` (`RATE_LIMIT`) to avoid parent/subagent
   deadlocks. Requests without a `sessionId` use ephemeral `anon-*` keys torn
@@ -142,16 +142,16 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   drains in-flight startup/bridge binding, cancels waiters, and rolls back late
   session replies from obsolete processes or conversations. `AcpTurn` tracks
   liveness through a single `terminal` state (`completed` | `cancelled` |
-  `failed`): `fail()` immediately ends liveness for `status().activeTurns`,
-  permission grants, tool calls, `park()`, and `dropTurn()` without waiting for
-  a consumer to drain the error, while normal completion calls `complete()` to
-  release waiters without marking the turn cancelled. A turn owns cancellation
-  through streaming and parked execution until drained, `agent_settled`
-  (`settleConversation()`) runs, or the process exits (aborted/undrained turns
-  wait up to 5 s for `promptSettled`); only a fully drained `tool-calls` handoff
-  preserves parked calls. First interruption wins (`abandon` vs `fail`), and
+  `failed`): failing a turn immediately ends liveness for
+  `status().activeTurns`, permission grants, and tool calls without waiting for
+  a consumer to drain the error, while normal completion releases waiters
+  without marking the turn cancelled. A turn owns cancellation through streaming
+  and parked execution until drained, `agent_settled` (`settleConversation()`)
+  runs, or the process exits (aborted/undrained turns wait up to 5 s for
+  `promptSettled`); only a fully drained `tool-calls` handoff preserves parked
+  calls. First terminal interruption wins (cancellation vs failure), and
   cancellation takes precedence over buffered output.
-- **Subprocess hardening (`src/host.ts`, `src/preflight.ts`):**
+- **Subprocess hardening (`src/host.ts`):**
   - Unix spawns `agy` in detached process groups (`-pid` `SIGTERM` → `SIGKILL`
     after 5 s for ACP or 1 s for helper commands); Windows terminates process
     trees via `taskkill /T /F /PID`. Helper commands wait up to 250 ms
@@ -189,18 +189,18 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
   and sockets without waiting on tool promises. Bridge listener errors route to
   `host.log.info` (discarded in the Pi extension to protect TUI rendering).
 
-### JSON-RPC framing (`src/jsonrpc.ts`)
+### JSON-RPC framing (`src/acp-process.ts`)
 
 - Newline-delimited JSON-RPC 2.0 over UTF-8 stdio streams.
 - Frames (or unterminated buffers) exceeding 16 MiB chars (`MAX_LINE_CHARS`)
   close the peer with `JsonRpcClosedError`, triggering child termination.
 - Partial remainders are re-materialized via UTF-16LE buffer copy to detach V8
   `SlicedString` backing memory.
-- Malformed/non-object lines are dropped via `onProtocolError` without closing
-  the link; malformed `message.error` objects reject the pending request with
-  `-32603`; unknown incoming agent requests return `-32601`.
+- Malformed or non-object lines are logged and dropped without closing the link;
+  malformed `message.error` objects reject the pending request with `-32603`;
+  unknown incoming agent requests return `-32601`.
 
-### Fail-closed permission policy (`src/permissions.ts`)
+### Fail-closed permission policy (`src/mcp-bridge.ts`)
 
 - Isolated `<PI_AGY_HOME>/agy/settings.json` sets
   `toolPermission: 'request-review'` and `agentMode: ''`.
@@ -242,8 +242,8 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
     or `Invalid \`signature\` in \`thinking\` block`) → `PROVIDER_ERROR` and
     marks `HiddenTurnError.needsRebuild` for clean rebuild
   - `429` / `RESOURCE_EXHAUSTED` / `overloaded` / capacity / rate-limit errors
-    (without explicit quota exhaustion) → `RATE_LIMIT` (shared regexes across
-    both RPC `mapError()` and SQLite hidden errors)
+    (without explicit quota exhaustion) → `RATE_LIMIT` (unified via
+    `classifyErrorText()` across both RPC `mapError()` and SQLite hidden errors)
   - `401` / `UNAUTHENTICATED` → `AUTH`; `403` / `PERMISSION_DENIED` → `SERVER`
     (preserving actionable detail instead of falling through to
     `EMPTY_RESPONSE`)
@@ -273,39 +273,37 @@ tool-heavy or continued turns:
    final segment reports zero prompt tokens) and capped proportionally with
    largest-remainder allocation so their sum never exceeds the resolved
    single-call prompt budget (`totalTokens` for live/metadata occupancy, or the
-   averaged `segPrompt` fallback). Single-call turns that already fit remain
-   unscaled, and cache-hit ratios are preserved.
+   averaged final-segment prompt fallback). Single-call turns that already fit
+   remain unscaled, and cache-hit ratios are preserved.
 3. `outputTokens` and `reasoningTokens` remain cumulative across `max_tokens`
    continuations.
 
 ## Quota reader and Pi stream contracts
 
-- **Quota reader (`src/quota.ts`) and model matching (`src/quota-match.ts`):**
+- **Quota reader and model matching (`src/quota.ts`):**
   `src/quota.ts` runs `agy usage --output-format json` with closed `stdin`, a
   1 MiB `stdout` cap, a 45 s timeout, and early abort if `stderr` matches
   `Authentication required`. Uses a monotonic clock (`performance.now()`) for
-  its 2-minute TTL, filters `disabled === true` buckets, and shares concurrent
-  in-flight queries. `src/quota-match.ts` owns model-to-group quota matching
-  (`quotaForModel`, explicit member lists, effort/thinking qualifiers, and
-  fail-closed ambiguity rejection), leaving `src/format.ts` focused on TUI
-  notice formatting.
+  its 2-minute TTL, filters `disabled === true` buckets, shares concurrent
+  in-flight queries, and owns model-to-group quota matching (`quotaForModel`,
+  explicit member lists, effort/thinking qualifiers, and fail-closed ambiguity
+  rejection), leaving `index.ts` focused on TUI notice formatting.
 - **Account email scan (`src/quota.ts`):** Checks `cli.log` plus the newest 10
   `log/cli-*.log` and `log/acp-server-*.log` files (newest-first, deduplicated),
   reading the tail 64 KiB first and falling back to the head 64 KiB when larger,
   cached for 10 s by path stat signatures.
-- **Warning keys, UI freshness, and unified `RuntimeState` (`index.ts`):**
+- **Warning keys, UI freshness, and runtime reset lifecycle (`index.ts`):**
   Visual status clearing (`clearStatus`) is decoupled from invalidating
   pending async UI work (`invalidatePendingUi`), so intra-provider
   `model_select` retargets an in-flight settled check while discarding stale
   `session_start` or command updates. Low-quota warning keys include group,
   bucket ID, window label, reset time, and threshold (`20` or `5`). Runtime
-  lifecycle is held in a single `RuntimeState` discriminated union
-  (`active` | `resetting` | `disposed`): `streamSimple`, network
-  `refreshModels`, `session_start`, and `/agy-acp status|quota|refresh` all wait
-  on an in-flight `/agy-acp reset` via `waitForActiveRuntime(signal)` (abortable
-  via TUI loader signal) and only treat the runtime as disposed when
-  `state.kind === 'disposed'`, while `models()` reads only when
-  `state.kind === 'active'`.
+  lifecycle tracks `disposed` and an in-flight `resetting` promise:
+  `streamSimple`, network `refreshModels`, `session_start`, and `/agy-acp
+  status|quota|refresh` all wait on an in-flight `/agy-acp reset` via
+  `waitForActiveRuntime(signal)` (abortable via TUI loader signal) and only
+  treat the runtime as disposed when `disposed` is true, while `models()` reads
+  only when `!disposed && !resetting`.
 - **Pi stream hooks (`src/pi-stream.ts`):**
   - `onPayload` can replace the request (strictly validated; invalid shapes
     throw `INVALID_PAYLOAD`; `sessionId` and `signal` are always preserved;

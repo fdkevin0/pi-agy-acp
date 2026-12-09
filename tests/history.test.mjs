@@ -6,14 +6,9 @@ import {
   PRELUDE_CHUNK_BYTES,
   renderSessionInstructions,
   renderTranscript,
-  replayPrompt,
   splitSystem,
 } from '../src/history.ts'
-import {
-  compactBridgeTool,
-  consumeToolDelta,
-  MAX_EAGER_BRIDGE_TOOL_BYTES,
-} from '../src/mcp-bridge.ts'
+import { compactBridgeTool, consumeToolDelta, MAX_EAGER_BRIDGE_TOOL_BYTES } from '../src/mcp-bridge.ts'
 import { digest } from '../src/util.ts'
 
 const joinText = (blocks) => blocks.filter((b) => b.type === 'text').map((b) => b.text).join('')
@@ -33,25 +28,22 @@ test('splitSystem extracts leading system messages and keeps mid-conversation sy
   assert.match(renderTranscript(split.messages), /<system_update>\nupdate\n<\/system_update>/)
 })
 
-test('replayPrompt keeps newest history within budget, truncates oversized newest tool result on UTF-8 boundary, and handles empty input', () => {
+test(
+  'openingPrompts keeps newest history within budget, truncates oversized newest tool result on UTF-8 boundary, ' +
+    'and handles empty input',
+  () => {
   const history = [
     { role: 'user', content: [{ type: 'text', text: 'old-message-' + 'a'.repeat(500) }] },
     { role: 'user', content: [{ type: 'text', text: 'recent-user' }] },
   ]
-  const blocks = replayPrompt(history, [], { maxHistoryBytes: 450 })
+  const blocks = openingPrompts(history, [], { maxHistoryBytes: 450 })[0]
   const text = joinText(blocks)
   assert.match(text, /Earlier 1 history messages omitted/)
   assert.match(text, /recent-user/)
   assert.match(text, new RegExp(EMPTY_INPUT_CONTINUATION))
 
-  const bigTool = [
-    {
-      role: 'tool',
-      toolCallId: 'tc1',
-      content: [{ type: 'text', text: '🚀'.repeat(800) }],
-    },
-  ]
-  const truncated = replayPrompt(bigTool, [], { maxHistoryBytes: 1800 })
+  const bigTool = [{ role: 'tool', toolCallId: 'tc1', content: [{ type: 'text', text: '🚀'.repeat(800) }] }]
+  const truncated = openingPrompts(bigTool, [], { maxHistoryBytes: 1800 })[0]
   const joined = joinText(truncated)
   assert.match(joined, /tool result truncated to fit the context replay budget/)
   assert.equal(joined.includes('\uFFFD'), false)
@@ -74,11 +66,18 @@ test('openingPrompts splits oversized instructions into prelude prompts instead 
   const chunked = openingPrompts([], input, { system: hugeSystem })
   assert.equal(chunked.length > 2, true)
   assert.equal(Buffer.byteLength(chunked[0][0].text, 'utf8') <= PRELUDE_CHUNK_BYTES + 256, true)
-  assert.match(renderSessionInstructions('sys', [{ name: 'bash', description: 'run', inputSchema: {} }]), /<harness_tool_instructions>/)
+  assert.match(
+    renderSessionInstructions('sys', [{ name: 'bash', description: 'run', inputSchema: {} }]),
+    /<harness_tool_instructions>/,
+  )
 })
 
 test('compactBridgeTool shrinks oversized schemas below eager byte threshold while preserving structure', () => {
-  const small = { name: 'read', description: 'Read a file.', inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }
+  const small = {
+    name: 'read',
+    description: 'Read a file.',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+  }
   assert.equal(compactBridgeTool(small), small)
 
   const huge = {
