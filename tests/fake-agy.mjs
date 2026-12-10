@@ -24,6 +24,7 @@ import { encodeGenMetadata, SAMPLE_MODELS } from './helpers.mjs'
 
 const logFile = process.env.FAKE_AGY_LOG
 const flatNames = process.env.FAKE_AGY_FLAT_NAMES === '1'
+const lazyMcp = process.env.FAKE_AGY_LAZY_MCP === '1'
 const homeIdx = process.argv.indexOf('--gemini-dir')
 const home = homeIdx >= 0 ? process.argv[homeIdx + 1] : undefined
 const sessions = new Map()
@@ -123,7 +124,11 @@ function askPermission(s, toolCall) {
 
 async function runToolCall(s, name, args, opts = {}) {
   const toolCallId = `tc${++toolCallSeq}`
-  const toolCall = {
+  const lazy = !opts.native && lazyMcp && s.mcp?._meta?.antigravity?.forceAllToolsEager !== true
+  const toolCall = lazy ? {
+    toolCallId, title: `MCP Tool ${name}`, kind: 'other', name: 'call_mcp_tool',
+    rawInput: { ServerName: 'pi', ToolName: name, Arguments: args },
+  } : {
     toolCallId,
     title: opts.native ? name : `mcp_pi_${name}`,
     kind: 'other',

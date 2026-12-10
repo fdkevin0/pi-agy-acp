@@ -163,6 +163,12 @@ test(
       ).outcome,
       rejected,
     )
+    const tc = { toolCallId: 'tc-lazy', name: 'call_mcp_tool', rawInput: { ServerName: 'pi', ToolName: 'bash' } }
+    const lazy = { reportedToolCalls: new Map() }
+    recordReportedToolCall(lazy, { sessionUpdate: 'tool_call', ...tc })
+    assert.deepEqual(decidePermission({ sessionId: 's1', toolCall: tc, options: OPTIONS }, makeCtx(lazy)), {
+      outcome: rejected, refusalReason: 'unknown MCP server non-pi:call_mcp_tool',
+    })
   },
 )
 

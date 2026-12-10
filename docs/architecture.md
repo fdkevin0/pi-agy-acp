@@ -28,8 +28,10 @@ Working directory is `<PI_AGY_HOME>/workspace`. ACP JSON-RPC timeouts:
 ### Opening prompt and replay budget
 
 - `session/new` attaches only a static MCP routing preamble
-  (`bridgeSystemPrompt()`). Live sessions register the local `pi` MCP server;
-  discovery (`warmup`) sessions pass `mcpServers: []`.
+  (`bridgeSystemPrompt()`). Live sessions register the local `pi` MCP server
+  with `_meta.antigravity.forceAllToolsEager` (required since `agy` 1.5.26
+  lazy-loads MCP tools via `call_mcp_tool`); discovery (`warmup`) sessions pass
+  `mcpServers: []`.
 - Pi's system prompt (`<system_instructions>`), supplemental tool schemas
   (`<harness_tool_instructions>`), and trailing live input are always emitted
   complete. `<pi_history>` fills the remaining bytes of the 160,000-byte replay

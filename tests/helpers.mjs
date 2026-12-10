@@ -82,7 +82,7 @@ export function spawnFakeAgy(extraEnv = {}) {
   return (argv, cwd) => {
     const child = spawn(process.execPath, [FAKE_AGY, ...argv.slice(1)], {
       cwd,
-      env: { ...process.env, ...extraEnv },
+      env: { HOME: cwd, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     let stderr = ''
