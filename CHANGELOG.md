@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.9...v0.2.10) (2026-12-10)
+
+
+### Bug Fixes
+
+* **acp:** request eager loading for Pi MCP tools ([#74](https://github.com/fdkevin0/pi-agy-acp/issues/74)) ([6be88c4](https://github.com/fdkevin0/pi-agy-acp/commit/6be88c40e4faa0014b9a3bd5d9d2af3c8095080c))
+
 ## [0.2.9](https://github.com/fdkevin0/pi-agy-acp/compare/v0.2.8...v0.2.9) (2026-12-06)
 
 
