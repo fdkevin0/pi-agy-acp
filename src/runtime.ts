@@ -519,6 +519,8 @@ export class AntigravityRuntime {
       const mcp = {
         type: 'http', name: MCP_SERVER_NAME, url: `${this.bridge.url}/${tenantKey}`,
         headers: [{ name: 'Authorization', value: `Bearer ${secret}` }],
+        // agy >= 1.5.26 lazy-loads ACP MCP servers via call_mcp_tool, whose flat permission lacks mcp_pi_* identity.
+        _meta: { antigravity: { forceAllToolsEager: true } },
       }
       const params = {
         cwd: this.preflight?.workspace ?? this.home, mcpServers: [mcp],

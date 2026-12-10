@@ -67,7 +67,7 @@ test('E2E streaming, prefix reuse, and history/system rebuild', async (t) => {
 })
 
 test('E2E parallel tool calls, dynamic tool addition via pi_call_tool, and E2E permission smoke check', async (t) => {
-  const { runtime } = makeRuntime(t)
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_FLAT_NAMES: '1', FAKE_AGY_LAZY_MCP: '1' } })
 
   const u1 = msg('u1', 'user', 'PCALL bash {"command":"ls"} ;; read {"path":"a.ts"}')
   const step1 = await collectChunks(
