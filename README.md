@@ -3,10 +3,22 @@
 [![CI](https://github.com/fdkevin0/pi-agy-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/fdkevin0/pi-agy-acp/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/pi-agy-acp)](https://www.npmjs.com/package/pi-agy-acp)
 
-Use Google Antigravity in Pi through the official, locally installed `agy` CLI.
-This extension registers the `antigravity-acp` provider and lets Pi execute the
-model's tool calls. It supports streaming text and reasoning, images, and
-parallel tool calls.
+> [!CAUTION]
+> **This extension can get your Antigravity access suspended** (see
+> [#76](https://github.com/fdkevin0/pi-agy-acp/issues/76)). The
+> [Terms of Service](https://antigravity.google/terms) prohibit using `agy` as a
+> "raw model proxy for an external agent loop," which is how this extension works.
+> Suspensions can be [appealed](https://forms.gle/hGzM9MEUv2azZsrb9).
+
+This extension uses Google Antigravity in Pi through the locally installed `agy`
+CLI, with streaming text and reasoning, images, and parallel tool calls.
+
+## Officially supported alternative
+
+Pi is an [eligible app for Google AI Ultra plans](https://aistudio.google.com/docs/google-ai-plan-in-other-apps):
+in Pi's model provider settings, select **Google AI Ultra plan** and connect your
+personal Google Account. Without Ultra, use a
+[Gemini API key](https://aistudio.google.com/apikey).
 
 ## Prerequisites
 
